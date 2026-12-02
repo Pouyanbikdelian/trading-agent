@@ -46,6 +46,12 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 # type so leading thinking blocks are skipped. AGENTS_MODEL_FRONTIER=
 # claude-opus-5 in .env rolls back without a deploy.
 FRONTIER_ANTHROPIC_MODEL = "claude-opus-5-5"
+# Triage tier: high-volume, low-stakes classification (event-watch headline
+# severity). Latest Sonnet at low effort, per Yan 2026-12-02: Opus for the
+# decisions that matter, Sonnet for sorting headlines. AGENTS_MODEL_TRIAGE /
+# AGENTS_TRIAGE_EFFORT override without a deploy.
+TRIAGE_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+TRIAGE_EFFORT = "low"
 FRONTIER_OPENAI_MODEL = "gpt-4o"
 DEFAULT_TIMEOUT_S = 180.0
 FRONTIER_TIMEOUT_S = 300.0
@@ -137,6 +143,8 @@ def _token_budget(tier: str | None, requested: int | None) -> int:
 
 def _anthropic_effort(tier: str | None) -> str:
     """The reasoning effort is explicit rather than a model-default gamble."""
+    if tier == "triage":
+        return os.getenv("AGENTS_TRIAGE_EFFORT", "") or TRIAGE_EFFORT
     try:
         from trading.core.config import settings
 
@@ -355,6 +363,8 @@ def _frontier_model_override() -> str | None:
 
 
 def _resolve_anthropic_model(tier: str | None) -> str:
+    if tier == "triage":
+        return os.getenv("AGENTS_MODEL_TRIAGE", "") or TRIAGE_ANTHROPIC_MODEL
     if tier == "frontier":
         return _frontier_model_override() or FRONTIER_ANTHROPIC_MODEL
     return _agents_model() or DEFAULT_ANTHROPIC_MODEL

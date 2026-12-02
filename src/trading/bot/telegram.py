@@ -81,6 +81,7 @@ HELP_TEXT = (
     "/committee — convene a debate now · /detail — the full transcript\n"
     "/pm — the PM's targets · /pm run — decide again (no order)\n"
     "/sleeve — the regime-switch ETF sleeve: regime and allocation\n"
+    "/runs — Claude API runs waiting for your Run/Skip tap\n"
     "/why SYM — why we bought, sold or held it\n"
     "/mandates — your standing instructions (type one to add it)\n"
     "/lessons · /lesson — what the desk has learned\n"
@@ -3855,6 +3856,8 @@ async def _dispatch(text: str, *, replied_to: str | None = None) -> str | None:
         return _cmd_detail()
     if cmd == "/events":
         return _cmd_events(args)
+    if cmd == "/runs":
+        return _cmd_llm_runs()
     if cmd == "/sleeve":
         from trading.portfolio.regime_sleeve import format_note, read_state
 
@@ -4284,6 +4287,44 @@ async def _cmd_unknown(cmd: str, text: str) -> str:
     return await _cmd_copilot(question)
 
 
+def _decide_llm_run(request_id: str, *, approve: bool) -> str:
+    """Run/Skip on a queued Claude API run (runtime/llm_gate.py).
+
+    The bot only records the decision; the runner polls for approved
+    requests and starts the job, so the paid work happens in the process
+    that owns the scheduler and the broker connection.
+    """
+    from trading.runtime import llm_gate
+
+    outcome, req = llm_gate.decide(settings.state_dir, request_id, approve=approve)
+    label = req.label if req is not None else "that run"
+    if outcome == "approved":
+        return f"▶️ Approved — starting *{label}* within ~15s."
+    if outcome == "skipped":
+        return f"⏭ Skipped — *{label}* will not run. Nothing was spent."
+    if outcome == "expired":
+        return f"⌛ Too late — *{label}* already expired unanswered. Nothing ran."
+    if outcome == "missing":
+        return "that request no longer exists — see `/runs` for what is waiting."
+    return f"*{label}* was already {outcome}."
+
+
+def _cmd_llm_runs() -> str:
+    """Open approval requests, newest first, each with its own buttons."""
+    from trading.runtime import llm_gate
+
+    if not llm_gate.required():
+        return "Approval gate is OFF (`LLM_APPROVAL_REQUIRED=false`): scheduled runs start on their own."
+    reqs = llm_gate.open_requests(settings.state_dir)
+    if not reqs:
+        return "🔐 No Claude API runs waiting. Scheduled runs will ask here before they spend."
+    lines = ["🔐 *Waiting / in flight*"]
+    for r in sorted(reqs, key=lambda r: r.created_at, reverse=True):
+        lines.append(f"• `{r.id}` {r.label} — {r.status}")
+    lines.append("_Use the Run/Skip buttons on each request card._")
+    return "\n".join(lines)
+
+
 async def _handle_callback(data: str) -> str:
     """Turn a button tap into the same work the typed command would do.
 
@@ -4309,6 +4350,9 @@ async def _handle_callback(data: str) -> str:
             return f"`{tokentail}` can't be run from a button."
         reply = await _dispatch(tokentail)
         return reply if reply is not None else "done."
+
+    if action in (keyboards.ACT_LLM_RUN, keyboards.ACT_LLM_SKIP):
+        return _decide_llm_run(tokentail, approve=action == keyboards.ACT_LLM_RUN)
 
     if action == keyboards.ACT_CMD_CONFIRM:
         return _confirm_staged_command(tokentail)

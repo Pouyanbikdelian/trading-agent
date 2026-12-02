@@ -156,6 +156,7 @@ REGISTRY: tuple[Spec, ...] = (
     ),
     Spec("/detail", "full transcript of the latest debate"),
     Spec("/sleeve", "regime-switch ETF sleeve: regime, legs, current allocation"),
+    Spec("/runs", "Claude API runs waiting for your Run/Skip approval"),
     Spec(
         "/events",
         "macro & geopolitical headlines (24h); 'detail' expands, 'now' scans",

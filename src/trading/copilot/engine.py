@@ -412,6 +412,14 @@ def evidence_scope(question: str) -> str:
             "pending plan",
             "order basket",
             "awaiting approval",
+            "proposal",
+            "proposed",
+            "propose",
+            "recommend",
+            "review card",
+            "regime sleeve",
+            "sleeve",
+            "why buy",
         )
     )
     risk = any(
@@ -424,6 +432,10 @@ def evidence_scope(question: str) -> str:
             "daily loss",
             "guard stop",
             "trailing stop",
+            "baseline",
+            "kill switch",
+            "high-water",
+            "holds",
         )
     )
     process = any(
@@ -464,8 +476,12 @@ def _now_source_names(scope: str, *, has_symbol: bool) -> tuple[str, ...]:
         "NOW_real_trading_account",
         "NOW_trading_account_orders",
         "NOW_active_cycle_proposal",
+        "NOW_latest_review_only_card",
+        "NOW_regime_sleeve",
+        "NOW_agent_pm_latest_decision",
         "NOW_agent_pm_simulated_book",
         "NOW_risk_state",
+        "NOW_baselines_and_holds",
         "NOW_lesson_book",
         "NOW_configuration",
         "NOW_operating_manual",
@@ -473,9 +489,20 @@ def _now_source_names(scope: str, *, has_symbol: bool) -> tuple[str, ...]:
     )
     scoped = {
         "live_account": ("NOW_real_trading_account", "NOW_trading_account_orders"),
-        "pm_book": ("NOW_agent_pm_simulated_book",),
-        "active_proposal": ("NOW_active_cycle_proposal",),
-        "risk": ("NOW_real_trading_account", "NOW_risk_state", "NOW_configuration"),
+        "pm_book": ("NOW_agent_pm_simulated_book", "NOW_agent_pm_latest_decision"),
+        "active_proposal": (
+            "NOW_active_cycle_proposal",
+            "NOW_latest_review_only_card",
+            "NOW_regime_sleeve",
+            "NOW_agent_pm_latest_decision",
+            "NOW_baselines_and_holds",
+        ),
+        "risk": (
+            "NOW_real_trading_account",
+            "NOW_risk_state",
+            "NOW_baselines_and_holds",
+            "NOW_configuration",
+        ),
         "operating_process": (
             "NOW_configuration",
             "NOW_operating_manual",
@@ -512,6 +539,10 @@ def _known_symbols(state_dir: Path) -> set[str]:
     of = facts.orders_and_fills(state_dir, limit=100)
     for o in of.get("orders", []):
         out.add(o["symbol"])
+    # Names on the current proposal / review card / sleeve count too: "why
+    # IEF?" about a proposed ETF must resolve to IEF (2026-12-02).
+    with contextlib.suppress(Exception):
+        out |= facts.plan_symbols(state_dir)
     return out
 
 
@@ -601,7 +632,16 @@ def answer(
         # history questions. General questions can still be answered
         # from the NOW facts (positions, orders, risk) without any
         # journal hit.
-        if sym and not decisions and not takes and not (scope == "live_account" and sym in known):
+        proposed = set()
+        with contextlib.suppress(Exception):
+            proposed = facts.plan_symbols(state_dir)
+        if (
+            sym
+            and not decisions
+            and not takes
+            and sym not in proposed
+            and not (scope == "live_account" and sym in known)
+        ):
             no_evidence = (
                 f"No recorded committee or PM decision mentions {sym}. "
                 "The journal covers committee rulings, agent takes and PM "
@@ -655,6 +695,16 @@ def answer(
             ),
             "NOW_active_cycle_proposal": lambda: _safe(
                 "active_plan", facts.active_cycle_plan, state_dir
+            ),
+            "NOW_latest_review_only_card": lambda: _safe(
+                "review_card", facts.latest_cycle_review, state_dir
+            ),
+            "NOW_regime_sleeve": lambda: _safe("regime_sleeve", facts.regime_sleeve_now, state_dir),
+            "NOW_agent_pm_latest_decision": lambda: _safe(
+                "pm_decision", facts.pm_decision_now, state_dir
+            ),
+            "NOW_baselines_and_holds": lambda: _safe(
+                "baselines", facts.baselines_and_holds, state_dir
             ),
             "NOW_agent_pm_simulated_book": lambda: _safe(
                 "pm_book", facts.pm_book, state_dir, data_dir

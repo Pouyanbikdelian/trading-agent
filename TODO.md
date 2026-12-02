@@ -134,6 +134,23 @@ Order of operations:
 - [ ] After two cycles: rerun `scripts/llm_cost.py` for real Opus 5.5
       token use; check specialist latency against `AGENTS_TIMEOUT_S`.
 
+## Cost control + fixes (2026-12-02)
+
+- [x] Regime sleeve: GTAA-5 month-end detection broke on the tz-aware live
+      cache (leg always 0%); min-variance stuck at equal weights (SLSQP ftol
+      vs daily-scale covariance). The live sleeve deployed ~26% of its share.
+- [x] Approval gate: every scheduled Claude-API job asks on Telegram first
+      (runtime/llm_gate.py, `/runs`, `LLM_APPROVAL_REQUIRED`). No daily cap
+      (Yan's call).
+- [x] Event watch on the triage tier (Sonnet 5.5, low effort).
+- [x] Copilot sees review-only cards, the regime sleeve + its rules, the PM's
+      latest reasoning, baselines and holds; its calls are now in
+      llm_usage.jsonl (tier `copilot`).
+- [ ] Copilot read *tools* (fetch on demand) instead of a fixed evidence
+      bundle — next step if answers are still thin.
+- [ ] Donchian leg normalises inverse-vol over all 11 ETFs, so it is
+      under-invested when few names break out; decide vs the zoo's version.
+
 ## Robustness wave 1 (2026-09-23, branch `claude/robustness-wave-1`)
 
 - [x] Bot: `/halt` with an apostrophe crashed the poll loop (shlex) and was

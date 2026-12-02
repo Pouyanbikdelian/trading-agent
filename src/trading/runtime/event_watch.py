@@ -368,6 +368,43 @@ def _prune(state: dict[str, Any], now: datetime) -> None:
         state["day"] = {"date": day, "alerts": 0, "llm_calls": 0}
 
 
+def _park(
+    awaiting: list[dict[str, Any]], clusters: list[dict[str, Any]], now: datetime
+) -> list[dict[str, Any]]:
+    """Keep screened-in stories (JSON-safe) until the operator approves triage."""
+    have = {a["title"] for a in awaiting}
+    for c in clusters:
+        if c["title"] in have:
+            continue
+        awaiting.append(
+            {
+                "t": now.isoformat(),
+                "title": c["title"],
+                "topic": c.get("topic", ""),
+                "score": c["score"],
+                "published": c.get("published", ""),
+                "sources": sorted(c["sources"]),
+                "titles": list(c["titles"])[:6],
+            }
+        )
+    awaiting.sort(key=lambda a: -a["score"])
+    return awaiting[:MAX_CANDIDATES_TO_LLM]
+
+
+def _unpark(a: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **a,
+        "sources": set(a.get("sources") or []),
+        "titles": list(a.get("titles") or [a["title"]]),
+    }
+
+
+def _prune_awaiting(awaiting: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """A parked story older than the alert memory is no longer news."""
+    cut = now - timedelta(hours=ALERT_MEMORY_HOURS)
+    return [a for a in awaiting if (_parse(a.get("t")) or now) >= cut]
+
+
 def _parse(ts: Any) -> datetime | None:
     try:
         return datetime.fromisoformat(str(ts))
@@ -391,7 +428,9 @@ def _in_quiet_hours(now: datetime) -> bool:
 def _default_llm(system: str, prompt: str) -> dict[str, Any]:
     from trading.agents.llm import complete_json
 
-    return complete_json(system, prompt)
+    # Triage tier = latest Sonnet at low effort: sorting headlines by
+    # severity does not need the Opus the committee decides with.
+    return complete_json(system, prompt, tier="triage")
 
 
 def _holdings(state_dir: Path) -> list[str]:
@@ -412,6 +451,7 @@ def run_event_watch(
     holdings: list[str] | None = None,
     now: datetime | None = None,
     force: bool = False,
+    llm_allowed: bool = True,
 ) -> dict[str, Any]:
     """One pass. Returns ``{"quiet": True, ...}`` or
     ``{"send": [events...], "held_for_digest": n, ...}``. Never raises on
@@ -457,6 +497,36 @@ def run_event_watch(
     clusters.sort(key=lambda c: -c["score"])
     clusters = clusters[:MAX_CANDIDATES_TO_LLM]
     result.update({"fetched": len(raw), "fresh": len(fresh), "candidates": len(clusters)})
+
+    # Approval gate (runtime/llm_gate.py). Without the operator's go-ahead
+    # the screened-in stories are parked, not triaged: they are already
+    # marked seen, so parking is the only thing that keeps them for the
+    # approved run. One ask per new batch; quiet hours never ask.
+    awaiting = _prune_awaiting(list(state.get("awaiting") or []), now)
+    if not llm_allowed:
+        if clusters:
+            awaiting = _park(awaiting, clusters, now)
+        ask = (
+            bool(awaiting) and not quiet and (bool(clusters) or not state.get("awaiting_asked_at"))
+        )
+        if ask:
+            state["awaiting_asked_at"] = now.isoformat()
+        state["awaiting"] = awaiting
+        result.update(
+            {
+                "needs_approval": ask,
+                "awaiting": len(awaiting),
+                "awaiting_top": [a["title"] for a in awaiting[:3]],
+            }
+        )
+        clusters = []
+    elif awaiting:
+        seen_titles = {c["title"] for c in clusters}
+        revived = [_unpark(a) for a in awaiting if a["title"] not in seen_titles]
+        clusters = sorted(revived + clusters, key=lambda c: -c["score"])[:MAX_CANDIDATES_TO_LLM]
+        state["awaiting"] = []
+        state.pop("awaiting_asked_at", None)
+        result["candidates"] = len(clusters)
 
     events: list[dict[str, Any]] = []
     if clusters and (state["day"]["llm_calls"] < max_llm or force):

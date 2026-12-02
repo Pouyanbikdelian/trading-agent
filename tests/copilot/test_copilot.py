@@ -265,7 +265,12 @@ def test_pm_explanation_excludes_the_real_trading_account(tmp_path: Path) -> Non
     )
 
     assert captured["answer_scope"] == "pm_book"
-    assert captured["authoritative_now_sources"] == ["NOW_agent_pm_simulated_book"]
+    # The PM's latest decision (its reasoning) is PM evidence too, never the
+    # real account (2026-12-02).
+    assert captured["authoritative_now_sources"] == [
+        "NOW_agent_pm_simulated_book",
+        "NOW_agent_pm_latest_decision",
+    ]
     assert "NOW_agent_pm_simulated_book" in captured
     assert "NOW_real_trading_account" not in captured
     assert "NOW_trading_account_orders" not in captured

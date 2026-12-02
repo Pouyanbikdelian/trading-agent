@@ -83,16 +83,25 @@ def _min_var(cov: np.ndarray, cap: float) -> np.ndarray:
     from scipy.optimize import minimize
 
     n = len(cov)
+    # Rescale to unit average variance before solving. Daily covariances are
+    # ~1e-5, below SLSQP's default ftol (1e-6): the solver declared success
+    # at its equal-weight starting point and the live min-variance leg was
+    # 1/6 everywhere (found 2026-12-02). Scaling leaves the argmin unchanged.
+    scale = float(np.mean(np.diag(cov)))
+    c = cov / scale if scale > 0 else cov
     res = minimize(
-        lambda w: w @ cov @ w,
+        lambda w: w @ c @ w,
         np.full(n, 1 / n),
-        jac=lambda w: 2 * cov @ w,
+        jac=lambda w: 2 * c @ w,
         bounds=[(0, cap)] * n,
         constraints=[{"type": "eq", "fun": lambda w: w.sum() - 1}],
         method="SLSQP",
-        options={"maxiter": 200},
+        options={"maxiter": 500, "ftol": 1e-12},
     )
-    return res.x if res.success else np.full(n, 1 / n)
+    if not res.success:
+        return np.full(n, 1 / n)
+    w = np.clip(res.x, 0.0, cap)
+    return w / w.sum()
 
 
 def regime_series(prices: pd.DataFrame, p: RegimeSwitchParams) -> pd.Series:
@@ -108,9 +117,19 @@ def regime_series(prices: pd.DataFrame, p: RegimeSwitchParams) -> pd.Series:
 
 
 def _month_end_rows(idx: pd.DatetimeIndex) -> pd.Series:
-    s = pd.Series(idx, index=idx)
-    last = s.groupby([idx.year, idx.month]).transform("max")
-    return pd.Series(idx == last.values, index=idx)
+    """True on the last row of each calendar month (the newest partial month
+    included, so the live sleeve sees today).
+
+    Positional, not timestamp, comparison. The first version compared the
+    index with ``transform("max").values``; on the live cache's tz-aware
+    index ``.values`` is tz-naive, every comparison was False, no month-end
+    was ever found and GTAA-5 sat at 0% from the day the sleeve went live
+    (found 2026-12-02 — the zoo had used a tz-naive panel, so research and
+    live disagreed silently).
+    """
+    pos = np.arange(len(idx))
+    last = pd.Series(pos, index=idx).groupby([idx.year, idx.month]).transform("max")
+    return pd.Series(pos == last.to_numpy(), index=idx)
 
 
 class _Legs:

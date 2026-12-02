@@ -222,3 +222,42 @@ def test_compact_is_headlines_only(tmp_path: Path) -> None:
 
 def test_title_key_is_order_insensitive() -> None:
     assert title_key("Iran strikes oil terminal") == title_key("Oil terminal: Iran strikes")
+
+
+def test_gated_run_parks_candidates_and_asks_once(tmp_path: Path) -> None:
+    """Approval gate: no LLM until approved, screened stories kept for it."""
+    r = run_event_watch(
+        tmp_path, fetch=lambda: STRIKE, llm=_boom, holdings=[], now=DAY, llm_allowed=False
+    )
+    assert r["needs_approval"] is True and r["awaiting"] == 1
+    assert "Iranian oil" in r["awaiting_top"][0]
+    # Next half hour, nothing new: still parked, no second ask.
+    r2 = run_event_watch(
+        tmp_path,
+        fetch=lambda: STRIKE,
+        llm=_boom,
+        holdings=[],
+        now=DAY + timedelta(minutes=30),
+        llm_allowed=False,
+    )
+    assert r2["needs_approval"] is False and r2["awaiting"] == 1
+    # Approved: the parked story is triaged even though it is no longer fresh.
+    r3 = run_event_watch(
+        tmp_path,
+        fetch=lambda: STRIKE,
+        llm=_llm_major,
+        holdings=["XLE"],
+        now=DAY + timedelta(minutes=40),
+        force=True,
+        llm_allowed=True,
+    )
+    assert r3["quiet"] is False and r3["send"][0]["severity"] == 5
+    st = json.loads((tmp_path / "event_watch.json").read_text())
+    assert st["awaiting"] == [] and "awaiting_asked_at" not in st
+
+
+def test_gated_noise_neither_asks_nor_parks(tmp_path: Path) -> None:
+    r = run_event_watch(
+        tmp_path, fetch=lambda: NOISE, llm=_boom, holdings=[], now=DAY, llm_allowed=False
+    )
+    assert not r.get("needs_approval") and r.get("awaiting", 0) == 0

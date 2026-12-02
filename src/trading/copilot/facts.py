@@ -8,6 +8,7 @@ carries its own timestamp so the engine can cite data ages honestly.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os as _os
 import sqlite3
@@ -311,6 +312,176 @@ def active_cycle_plan(state_dir: Path) -> dict[str, Any]:
         "filterable_symbols": pending.get("selectable_symbols", []),
         "candidate_alternatives": candidates[:5] if isinstance(candidates, list) else [],
     }
+
+
+def latest_cycle_review(state_dir: Path) -> dict[str, Any]:
+    """The newest REVIEW-ONLY cycle card (a plan that could not be approved).
+
+    2026-12-02: the bot showed a blocked live-account review listing IEF and
+    TLT, and the copilot answered that no decision mentioned either — it only
+    read ``cycle_approval_pending.json``, and a blocked review is written
+    elsewhere on purpose so it can never be approved. Reading it here, labelled
+    as non-executable, closes that blind spot without weakening the split.
+    """
+    path = Path(state_dir) / "cycle_halted_review.json"
+    if not path.exists():
+        return {"available": False, "note": "no review-only cycle card on disk"}
+    try:
+        payload = json.loads(path.read_text())
+    except Exception:
+        return {"available": False, "note": "review card unreadable"}
+    if not isinstance(payload, dict):
+        return {"available": False, "note": "review card has an invalid shape"}
+    return {
+        "available": True,
+        "note": (
+            "REVIEW-ONLY card: shown to the operator, NEVER approvable or executable. "
+            "Use it to explain what the desk would have done and why it was blocked."
+        ),
+        "review_id": str(payload.get("id") or "")[:12],
+        "built_at": payload.get("built_at"),
+        "blocked_because": payload.get("halt_reason"),
+        "halted": payload.get("halted"),
+        "account": payload.get("account"),
+        "plan": payload.get("plan"),
+        "notes": payload.get("notes"),
+    }
+
+
+#: How each regime-sleeve leg picks its ETFs — so the copilot can say WHY a
+#: name is in the sleeve instead of "it doesn't appear anywhere".
+REGIME_SLEEVE_RULES = {
+    "what_it_is": (
+        "Mechanical regime-switch ETF sleeve (strategies/regime_switch.py), a fixed share "
+        "of the account (REGIME_SLEEVE_PCT). No LLM picks these names: the regime decides "
+        "which legs run, each leg's rule decides the ETFs."
+    ),
+    "regime": (
+        "SPY vs its 200-day average (bull/bear); in a bull, SPY 21-day volatility vs its "
+        "1-year median (calm/stressed, shown as 'volatile')."
+    ),
+    "legs": {
+        "qqq_trend": "QQQ while its 50-day EMA is above its 200-day EMA, else cash.",
+        "risk_parity": "Core-6 (SPY EFA IEF TLT GLD DBC) weighted so each adds equal risk.",
+        "gtaa5": "SPY EFA IEF DBC GLD, 20% each, only while above its 10-month average.",
+        "donchian": (
+            "11 ETFs; a name turns on at a 100-day high and off at a 50-day low, "
+            "inverse-volatility weighted."
+        ),
+        "min_variance": (
+            "Core-6 weights minimising portfolio variance on 1 year of returns (cap 50%) "
+            "— this is why bonds (IEF, TLT) appear: they are the low-volatility assets."
+        ),
+    },
+    "legs_per_regime": {
+        "bull/calm": "QQQ trend 28% + risk parity 72%",
+        "bull/stressed": "GTAA-5 39% + Donchian 35% + min-variance 26%",
+        "bear": "GTAA-5 100%",
+    },
+}
+
+
+def regime_sleeve_now(state_dir: Path) -> dict[str, Any]:
+    """The regime sleeve's last allocation plus the rules that produced it."""
+    try:
+        from trading.portfolio.regime_sleeve import read_state
+
+        state = read_state(Path(state_dir)) or {}
+    except Exception as e:
+        state = {"unavailable": f"{type(e).__name__}: {e}"}
+    weights = state.get("weights") or {}
+    eff = float(state.get("effective_pct", state.get("sleeve_pct", 0.0)) or 0.0)
+    return {
+        "available": bool(state) and "unavailable" not in state,
+        "regime": state.get("regime"),
+        "legs_used": state.get("legs"),
+        "sleeve_pct_of_account": state.get("sleeve_pct"),
+        "effective_pct_of_account": state.get("effective_pct"),
+        "weights_within_sleeve": weights,
+        "weights_pct_of_account": {s: round(float(w) * eff * 100, 2) for s, w in weights.items()},
+        "prices_as_of": state.get("asof"),
+        "computed_for_cycle": state.get("cycle_ts"),
+        "rules": REGIME_SLEEVE_RULES,
+    }
+
+
+def pm_decision_now(state_dir: Path) -> dict[str, Any]:
+    """The Agent PM's latest decision: targets and its own reasoning.
+
+    Distinct from ``pm_book`` (the simulated holdings): this is WHY the PM
+    wants what the live cycle is proposing for its sleeve.
+    """
+    path = Path(state_dir) / "agent_pm" / "last_run.json"
+    if not path.exists():
+        return {"available": False}
+    try:
+        run = json.loads(path.read_text())
+    except Exception:
+        return {"available": False, "note": "last PM decision unreadable"}
+    if not isinstance(run, dict):
+        return {"available": False}
+    forecasts = (run.get("target_forecasts") or {}).get("targets")
+    return {
+        "available": True,
+        "note": "The Agent PM's most recent decision (Opus). Its weights feed the live PM sleeve.",
+        "decided_at": run.get("ts"),
+        "target_weights": run.get("weights"),
+        "dropped": run.get("dropped"),
+        "rationale": str(run.get("rationale") or "")[:4000],
+        "execution_summary": run.get("execution_summary"),
+        "allocation_facts": run.get("allocation_facts"),
+        "forecasts_for_targets": forecasts,
+        "requires_operator_review": run.get("requires_operator_review"),
+    }
+
+
+def baselines_and_holds(state_dir: Path) -> dict[str, Any]:
+    """Kill-switch baselines (desk vs account scope) and the operator's holds."""
+    out: dict[str, Any] = {}
+    try:
+        raw = json.loads((Path(state_dir) / "halt.json").read_text())
+        out["kill_switch"] = {
+            k: raw.get(k)
+            for k in (
+                "halted",
+                "reason",
+                "equity_high_watermark",
+                "daily_equity_open",
+                "daily_baseline_session",
+                "daily_baseline_source",
+                "daily_baseline_currency",
+                "baseline_scope",
+            )
+        }
+    except Exception:
+        out["kill_switch"] = {"available": False}
+    try:
+        from trading.runner.holds import load_holds
+
+        out["holds"] = sorted(load_holds(Path(state_dir)))
+        out["holds_meaning"] = (
+            "Held/pinned symbols: the desk will not trade them (a hold on a name "
+            "not owned blocks buying it)."
+        )
+    except Exception:
+        out["holds"] = None
+    return out
+
+
+def plan_symbols(state_dir: Path) -> set[str]:
+    """Every symbol the desk is currently proposing or allocating."""
+    syms: set[str] = set()
+    for fn in (active_cycle_plan, latest_cycle_review):
+        with contextlib.suppress(Exception):
+            plan = fn(state_dir).get("plan") or {}
+            for o in plan.get("orders") or []:
+                if isinstance(o, dict) and o.get("symbol"):
+                    syms.add(str(o["symbol"]).upper())
+    with contextlib.suppress(Exception):
+        syms |= {str(s).upper() for s in regime_sleeve_now(state_dir)["weights_within_sleeve"]}
+    with contextlib.suppress(Exception):
+        syms |= {str(s).upper() for s in (pm_decision_now(state_dir).get("target_weights") or {})}
+    return syms
 
 
 def last_close(data_dir: Path, symbol: str) -> dict[str, Any]:

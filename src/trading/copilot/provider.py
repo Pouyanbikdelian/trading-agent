@@ -21,6 +21,7 @@ nothing in this module has access to them anyway.
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -112,8 +113,31 @@ def _anthropic_body(system: str, prompt: str, model: str) -> tuple[dict[str, Any
     return body, TIMEOUT_S
 
 
+def _telemetry(cfg: ProviderConfig, body: dict[str, Any], timeout_s: float, **row: Any) -> None:
+    """Copilot calls go in llm_usage.jsonl like every other paid call.
+
+    Until 2026-12-02 they were the one Claude API spend the cost report
+    could not see. Never fatal: an answer must not fail on bookkeeping.
+    """
+    try:
+        from trading.agents.llm import _record_telemetry
+
+        _record_telemetry(
+            provider=cfg.name,
+            model=cfg.model,
+            tier="copilot",
+            effort=(body.get("output_config") or {}).get("effort"),
+            max_tokens=int(body.get("max_tokens") or 0),
+            timeout_s=timeout_s,
+            **row,
+        )
+    except Exception:
+        pass
+
+
 def _anthropic(system: str, prompt: str, cfg: ProviderConfig) -> str:
     body, timeout_s = _anthropic_body(system, prompt, cfg.model)
+    started = time.monotonic()
     r = httpx.post(
         (cfg.base_url or "https://api.anthropic.com") + "/v1/messages",
         headers={
@@ -124,9 +148,29 @@ def _anthropic(system: str, prompt: str, cfg: ProviderConfig) -> str:
         json=body,
         timeout=timeout_s,
     )
+    latency_ms = (time.monotonic() - started) * 1_000
     if r.status_code != 200:
+        _telemetry(
+            cfg,
+            body,
+            timeout_s,
+            latency_ms=latency_ms,
+            usage=None,
+            stop_reason=None,
+            error_type="HTTPStatus",
+            http_status=r.status_code,
+        )
         raise ProviderError(f"anthropic HTTP {r.status_code}: {r.text[:200]}")
     data: dict[str, Any] = r.json()
+    _telemetry(
+        cfg,
+        body,
+        timeout_s,
+        latency_ms=latency_ms,
+        usage=data.get("usage") if isinstance(data.get("usage"), dict) else None,
+        stop_reason=str(data.get("stop_reason")) if data.get("stop_reason") else None,
+        http_status=r.status_code,
+    )
     text = "".join(b.get("text", "") for b in data.get("content", []))
     if data.get("stop_reason") == "max_tokens":
         # Say so, rather than let a half-sentence read as the whole answer.

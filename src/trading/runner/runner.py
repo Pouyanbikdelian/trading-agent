@@ -22,7 +22,7 @@ import contextlib
 import json
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -611,7 +611,7 @@ class Runner:
         # is the session's close. Always registered; the job itself returns
         # at once unless FORECAST_SHADOW_ENABLED is set.
         self._scheduler.add_job(
-            self._run_forecast_shadow_async,
+            self._llm_gated("forecast_shadow"),
             CronTrigger(day_of_week="mon-fri", hour=18, minute=15, timezone="America/New_York"),
             id="forecast_shadow",
             replace_existing=True,
@@ -640,7 +640,7 @@ class Runner:
             os.getenv("ANTHROPIC_API_KEY") or os.getenv("OPENAI_API_KEY")
         ):
             self._scheduler.add_job(
-                self._run_historian_async,
+                self._llm_gated("historian"),
                 _historian_trigger(),
                 id="historian",
                 replace_existing=True,
@@ -900,6 +900,7 @@ class Runner:
 
         from apscheduler.schedulers.asyncio import AsyncIOScheduler
         from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.interval import IntervalTrigger
 
         self._scheduler = AsyncIOScheduler(timezone=self.config.schedule_tz)
         # CYCLE_EVERY_WEEKS gates the cron (runner/cadence.py); weekly is
@@ -910,7 +911,19 @@ class Runner:
                 timezone=self.config.schedule_tz,
             )
         )
-        self._scheduler.add_job(self._run_cycle_async, trigger, id="cycle", replace_existing=True)
+        # Every scheduled Claude-API job asks first (runtime/llm_gate.py); the
+        # scheduler fires the request, the operator's tap fires the job.
+        self._scheduler.add_job(
+            self._llm_gated("cycle"), trigger, id="cycle", replace_existing=True
+        )
+        self._scheduler.add_job(
+            self._process_llm_approvals,
+            IntervalTrigger(seconds=15),
+            id="llm_approvals",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         dst_warning = _cycle_dst_warning(self.config.schedule_cron, self.config.schedule_tz)
         if dst_warning:
             logger.bind(component="runner").warning(dst_warning)
@@ -920,7 +933,6 @@ class Runner:
         # Off-cycle trigger watcher: polls state/trigger_now.flag every 30s
         # and fires a cycle when the operator (via /mode confirm or
         # `trading mode set X --now`) drops the flag.
-        from apscheduler.triggers.interval import IntervalTrigger
 
         self._scheduler.add_job(
             self._check_trigger_flag,
@@ -1037,7 +1049,7 @@ class Runner:
                 _os.getenv("ANTHROPIC_API_KEY") or _os.getenv("OPENAI_API_KEY")
             ):
                 self._scheduler.add_job(
-                    self._run_committee_async,
+                    self._llm_gated("agent_committee"),
                     self._cadence_gate(
                         _committee_trigger(self.config.schedule_cron, self.config.schedule_tz)
                     ),
@@ -1105,7 +1117,7 @@ class Runner:
                     or CronTrigger(day_of_week="mon", hour=14, minute=30, timezone="UTC")
                 )
                 self._scheduler.add_job(
-                    self._run_scheduled_agent_pm_async,
+                    self._llm_gated("agent_pm"),
                     _pm_trigger,
                     id="agent_pm",
                     replace_existing=True,
@@ -1926,6 +1938,7 @@ class Runner:
                 every_weeks=every,
                 anchor=anchor,
             )
+            findings = [f for f in findings if not self._missed_cycle_was_gated(f.key)]
             for finding in cycle_watch.unalerted(settings.state_dir, findings):
                 if finding.level == "critical":
                     self.alerts.critical(finding.message)
@@ -2470,15 +2483,26 @@ class Runner:
         except Exception:
             logger.bind(component="guards").exception("guards run failed")
 
-    async def _run_sentinel_async(self) -> None:
+    async def _run_sentinel_async(self, *, llm_approved: bool = False) -> None:
         """Intraday risk watch — INFORMATION ONLY. Sends a caution alert when a
         tripwire fires; it never convenes the committee (that path is the
         twice-weekly schedule, the late-day de-risk check, and /committee) and
         never touches the order path."""
         try:
+            from trading.runtime import llm_gate
             from trading.runtime.sentinel import format_sentinel_alert, run_sentinel
 
-            result = await asyncio.to_thread(run_sentinel, settings.state_dir)
+            result = await asyncio.to_thread(
+                run_sentinel,
+                settings.state_dir,
+                llm_allowed=llm_approved or not llm_gate.required(),
+            )
+            if result.get("needs_approval"):
+                self._request_llm_approval(
+                    "sentinel",
+                    detail="*Tripped:* " + "; ".join(result.get("triggers") or []),
+                )
+                return
             if result.get("quiet"):
                 return
             if str(result.get("severity", "")).strip().lower() == "false_alarm":
@@ -2497,14 +2521,29 @@ class Runner:
         except Exception:
             logger.bind(component="sentinel").exception("sentinel run failed")
 
-    async def _run_event_watch_async(self, *, force: bool = False) -> None:
+    async def _run_event_watch_async(
+        self, *, force: bool = False, llm_approved: bool = False
+    ) -> None:
         """Macro/geopolitical news triage — INFORMATION ONLY. One Telegram
         message per run at most; severity-5 events get the read-only
         sentinel buttons (Debate it / Positions)."""
         try:
+            from trading.runtime import llm_gate
             from trading.runtime.event_watch import format_event_alert, run_event_watch
 
-            result = await asyncio.to_thread(run_event_watch, settings.state_dir, force=force)
+            # A typed /events now (force) is the operator asking: no gate.
+            result = await asyncio.to_thread(
+                run_event_watch,
+                settings.state_dir,
+                force=force,
+                llm_allowed=force or llm_approved or not llm_gate.required(),
+            )
+            if result.get("needs_approval"):
+                top = "\n".join(f"• {t[:140]}" for t in result.get("awaiting_top") or [])
+                self._request_llm_approval(
+                    "event_watch",
+                    detail=f"{result.get('awaiting', 0)} screened-in headline(s), e.g.:\n{top}",
+                )
             events = result.get("send") or []
             if result.get("quiet") or not events:
                 if force:
@@ -2533,6 +2572,116 @@ class Runner:
             flag.unlink()
         await self._run_event_watch_async(force=True)
 
+    # ------------------------------------------------ Claude API approval gate
+    def _llm_job_runners(self) -> dict[str, Callable[[], Awaitable[None]]]:
+        """What an approved request actually runs, per gated job id."""
+        return {
+            "cycle": self._run_approved_cycle_async,
+            "agent_committee": self._run_committee_async,
+            "agent_pm": self._run_scheduled_agent_pm_async,
+            "historian": self._run_historian_async,
+            "forecast_shadow": self._run_forecast_shadow_async,
+            "sentinel": lambda: self._run_sentinel_async(llm_approved=True),
+            "event_watch": lambda: self._run_event_watch_async(force=True, llm_approved=True),
+            "committee_lateday": self._run_committee_async,
+        }
+
+    async def _run_approved_cycle_async(self) -> None:
+        """An approved scheduled cycle behaves like a typed /cycle: the
+        approval may land hours after the PM's pre-cycle slot, so a stale
+        PM decision is refreshed first rather than refused on freshness."""
+        await self._refresh_pm_before_manual_cycle()
+        await self._run_cycle_async()
+
+    def _llm_gated(self, job: str) -> Callable[[], Awaitable[None]]:
+        """Scheduler entry point for a gated job: ask, don't run."""
+
+        async def fire() -> None:
+            from trading.runtime import llm_gate
+
+            if not llm_gate.required() or not self._llm_job_needs_gate(job):
+                await self._llm_job_runners()[job]()
+                return
+            self._request_llm_approval(job)
+
+        fire.__name__ = f"llm_gated_{job}"
+        return fire
+
+    @staticmethod
+    def _missed_cycle_was_gated(key: str) -> bool:
+        """A scheduled cycle waiting on (or skipped at) the approval gate is
+        not an outage — don't page "missed cycle" for the operator's choice."""
+        if not key.startswith("missed:"):
+            return False
+        try:
+            from trading.runtime import llm_gate
+
+            fire = datetime.fromisoformat(key.split(":", 1)[1])
+            return llm_gate.requested_since(
+                settings.state_dir, "cycle", fire - timedelta(minutes=5)
+            )
+        except Exception:
+            return False
+
+    @staticmethod
+    def _llm_job_needs_gate(job: str) -> bool:
+        # Shadow forecasts are free (model fit only) unless the LLM lens is on.
+        if job == "forecast_shadow":
+            return bool(getattr(settings, "forecast_shadow_enabled", False)) and bool(
+                getattr(settings, "forecast_shadow_llm", False)
+            )
+        return True
+
+    def _request_llm_approval(self, job: str, *, detail: str = "") -> None:
+        from trading.bot.keyboards import llm_gate_keyboard
+        from trading.runtime import llm_gate
+
+        try:
+            req, is_new = llm_gate.request(settings.state_dir, job, detail=detail)
+        except Exception:
+            logger.bind(component="llm_gate").exception(f"could not queue approval for {job}")
+            return
+        logger.bind(component="llm_gate").info(
+            f"{job}: approval {'requested' if is_new else 'already waiting'} ({req.id})"
+        )
+        if is_new:
+            self.alerts.info(llm_gate.format_request(req), buttons=llm_gate_keyboard(req.id))
+
+    async def _process_llm_approvals(self) -> None:
+        """Start approved runs; expire unanswered ones (silently — the card
+        already said it would be skipped)."""
+        from trading.runtime import llm_gate
+
+        try:
+            for req in llm_gate.expire_stale(settings.state_dir):
+                logger.bind(component="llm_gate").info(f"{req.job}: expired unanswered ({req.id})")
+            claimed = llm_gate.claim_approved(settings.state_dir)
+        except Exception:
+            logger.bind(component="llm_gate").exception("approval queue unreadable")
+            return
+        tasks: set[asyncio.Task[None]] = getattr(self, "_llm_tasks", set())
+        self._llm_tasks = tasks
+        for req in claimed:
+            task = asyncio.create_task(self._run_llm_request(req))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+    async def _run_llm_request(self, req: Any) -> None:
+        from trading.runtime import llm_gate
+
+        runner = self._llm_job_runners().get(req.job)
+        if runner is None:
+            llm_gate.finish(settings.state_dir, req, ok=False, note="unknown job")
+            return
+        logger.bind(component="llm_gate").info(f"{req.job}: approved, running ({req.id})")
+        try:
+            await runner()
+        except Exception as e:
+            logger.bind(component="llm_gate").exception(f"{req.job} failed after approval")
+            llm_gate.finish(settings.state_dir, req, ok=False, note=f"{type(e).__name__}: {e}")
+            return
+        llm_gate.finish(settings.state_dir, req, ok=True)
+
     async def _run_lateday_derisk_async(self) -> None:
         """Late-day de-risk gate (~50 min before the close). If a holding has
         cratered on the day (>= DERISK_DROP_PCT), convene the committee once —
@@ -2546,7 +2695,15 @@ class Runner:
                 return
             self.alerts.info(format_derisk_alert(result))
             if result.get("convene"):
-                await self._run_committee_async()
+                from trading.runtime import llm_gate
+
+                if llm_gate.required():
+                    self._request_llm_approval(
+                        "committee_lateday",
+                        detail="Down on the day: " + ", ".join(result.get("drops") or []),
+                    )
+                else:
+                    await self._run_committee_async()
         except Exception:
             logger.bind(component="sentinel").exception("late-day de-risk run failed")
 

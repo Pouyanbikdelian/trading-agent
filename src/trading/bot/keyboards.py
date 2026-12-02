@@ -53,6 +53,8 @@ ACT_DESK_CANCEL = "dx"
 ACT_CMD_CONFIRM = "cc"  # confirm a staged operator command (token = its id)
 ACT_CMD_CANCEL = "cx"
 ACT_RUN = "run"  # a read-only command, named in the token
+ACT_LLM_RUN = "lr"  # approve one queued Claude API run (token = request id)
+ACT_LLM_SKIP = "lx"  # skip it
 
 # Read-only commands a button may run. An allowlist rather than "any
 # command": it means a malformed or hostile callback cannot reach a
@@ -170,6 +172,22 @@ def events_keyboard(major: bool = False) -> dict[str, Any]:
     if major:
         row.append(_button("🧠 Debate it", ACT_RUN, "/committee"))
     return _markup([row])
+
+
+def llm_gate_keyboard(request_id: str) -> dict[str, Any]:
+    """Run/Skip for one queued Claude API run (runtime/llm_gate.py).
+
+    Bound to the request id, so an old card in the chat history can only
+    ever approve the run it was minted for — never whatever is queued now.
+    """
+    return _markup(
+        [
+            [
+                _button("▶️ Run", ACT_LLM_RUN, request_id),
+                _button("⏭ Skip", ACT_LLM_SKIP, request_id),
+            ]
+        ]
+    )
 
 
 def sentinel_keyboard() -> dict[str, Any]:

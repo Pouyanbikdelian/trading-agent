@@ -29,6 +29,7 @@ every agent. De-risking remains the operator's decision.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -244,6 +245,7 @@ def run_sentinel(
     llm: LlmFn | None = None,
     moves: dict[str, float] | None = None,
     now: datetime | None = None,
+    llm_allowed: bool = True,
 ) -> dict[str, Any]:
     """One watch cycle — INFORMATION ONLY. Returns ``{'quiet': True}`` when
     nothing fired or the alert is debounced, else the sentinel's judgment for
@@ -277,6 +279,23 @@ def run_sentinel(
                 return {"quiet": True, "debounced": True, "triggers": triggers}
         except Exception:
             pass
+
+    if not llm_allowed:
+        # Approval gate (runtime/llm_gate.py): the wires are free, the
+        # judgment is not. Ask once per debounce window unless the move
+        # got materially worse; the approved run re-checks the wires.
+        asked = state.get("asked_moves") or {}
+        last_ask = state.get("approval_asked_ts")
+        if last_ask and not _material_change(tripped, asked, step):
+            with contextlib.suppress(Exception):
+                age_h = (now - datetime.fromisoformat(last_ask)).total_seconds() / 3600
+                if age_h < alert_debounce_h:
+                    return {"quiet": True, "awaiting_approval": True, "triggers": triggers}
+        state["approval_asked_ts"] = now.isoformat()
+        state["asked_moves"] = tripped
+        state["day"] = today
+        _save_state(state_dir, state)
+        return {"quiet": False, "needs_approval": True, "triggers": triggers}
 
     llm = llm or _default_llm
     try:

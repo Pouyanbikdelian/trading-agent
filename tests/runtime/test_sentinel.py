@@ -182,3 +182,25 @@ def test_the_sentinel_prompt_keeps_the_systemic_inputs_and_valid_json() -> None:
     assert out["vol_surface"] == {"skew": 1.4} and out["macro_dial"] == {"composite": -1.2}
     assert 0 < len(out["positions"]) < 200
     assert out["_prompt_omissions"][0].startswith("positions: kept")
+
+
+def test_gated_sentinel_asks_instead_of_calling_the_llm(tmp_path: Path) -> None:
+    _seed_book(tmp_path, {"SMH": 10})
+    moves = {"SPY": -2.1, "^VIX": 28.0, "SMH": -6.2}
+
+    def boom(s: str, p: str) -> dict[str, Any]:
+        raise AssertionError("no LLM before approval")
+
+    now = datetime(2026, 12, 2, 15, 0, tzinfo=timezone.utc)
+    r = run_sentinel(tmp_path, llm=boom, moves=moves, now=now, llm_allowed=False)
+    assert r["needs_approval"] is True and r["triggers"]
+    # Fifteen minutes later, same wires: no second ask.
+    r2 = run_sentinel(
+        tmp_path, llm=boom, moves=moves, now=now + timedelta(minutes=15), llm_allowed=False
+    )
+    assert r2["quiet"] is True and r2.get("awaiting_approval") is True
+    # Approved run judges as before.
+    r3 = run_sentinel(
+        tmp_path, llm=_info, moves=moves, now=now + timedelta(minutes=16), llm_allowed=True
+    )
+    assert r3["quiet"] is False and r3["severity"] == "alarm"

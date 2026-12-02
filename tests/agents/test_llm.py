@@ -198,3 +198,25 @@ def test_the_anthropic_stop_reason_is_recorded(monkeypatch) -> None:
     monkeypatch.setattr(llm, "_record_telemetry", lambda **row: None)
     llm._call_anthropic("s", "p", model="claude-opus-5-5", max_tokens=100, tier=None)
     assert llm.last_stop_reason() == "max_tokens"
+
+
+def test_triage_tier_routes_to_sonnet_at_low_effort(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTS_MODEL_TRIAGE", raising=False)
+    monkeypatch.delenv("AGENTS_TRIAGE_EFFORT", raising=False)
+    assert llm._resolve_anthropic_model("triage") == "claude-sonnet-5-5"
+    assert llm._anthropic_effort("triage") == "low"
+    monkeypatch.setenv("AGENTS_MODEL_TRIAGE", "claude-haiku-5-5")
+    assert llm._resolve_anthropic_model("triage") == "claude-haiku-5-5"
+    # the other tiers are untouched
+    assert llm._resolve_anthropic_model("frontier") == llm.FRONTIER_ANTHROPIC_MODEL
+
+
+def test_event_watch_triage_uses_the_triage_tier(monkeypatch) -> None:
+    from trading.runtime import event_watch
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        llm, "complete_json", lambda system, prompt, **kw: seen.update(kw) or {"events": []}
+    )
+    event_watch._default_llm("s", "p")
+    assert seen == {"tier": "triage"}
