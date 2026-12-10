@@ -118,6 +118,9 @@ def _candidate_review_plan(
             "note": "Ideas come from several independent screens (see candidate_ladder.idea_board). Review each with its screen's facts; select only with a current thesis and risk budget. Cash needs an explicit comparison. These are review candidates, not orders.",
         }
     return {
+        "idea_board_unavailable": str(
+            ladder.get("idea_board_unavailable") or "no idea board in the candidate snapshot"
+        ),
         "blocked_mechanical": blocked,
         "eligible_ranked": eligible,
         "mechanical_to_review": mechanical,

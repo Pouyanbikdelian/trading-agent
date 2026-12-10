@@ -1917,6 +1917,11 @@ def _format_idea_sources(result: dict[str, Any]) -> list[str]:
     plan = result.get("candidate_review_plan") or {}
     by_source = plan.get("review_by_source") if isinstance(plan, dict) else None
     if not isinstance(by_source, dict) or not by_source:
+        # A missing board must be loud: its absence looks exactly like a
+        # momentum-only book the PM chose (2026-12-10, 252-bar frame).
+        why = plan.get("idea_board_unavailable") if isinstance(plan, dict) else None
+        if why:
+            return [f"⚠️ _idea board missing ({why}) — momentum ladder only this run_"]
         return []
     weights = result.get("weights") or {}
     reviewed = " · ".join(f"{_SOURCE_LABEL.get(k, k)} {len(v)}" for k, v in by_source.items() if v)

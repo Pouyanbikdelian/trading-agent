@@ -4050,7 +4050,14 @@ class Cycle:
                 )
                 if board:
                     snapshot["idea_board"] = board
-            except Exception:
+                else:
+                    from trading.agents.idea_board import unavailable_reason
+
+                    why = unavailable_reason(prices) or "no board returned"
+                    snapshot["idea_board_unavailable"] = why
+                    logger.bind(component="cycle").warning(f"idea board unavailable: {why}")
+            except Exception as exc:
+                snapshot["idea_board_unavailable"] = f"{type(exc).__name__}: {exc}"[:200]
                 logger.bind(component="cycle").exception("idea board failed; ladder only")
         return ranked, snapshot
 

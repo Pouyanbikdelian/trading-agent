@@ -166,3 +166,29 @@ def test_slot_tables_cover_every_source(state: str) -> None:
     from trading.agents.idea_board import SOURCES
 
     assert set(REVIEW_SLOTS[state]) == set(SOURCES)
+
+
+def test_a_252_bar_frame_like_the_live_runner_builds_a_board() -> None:
+    """The live runner loads exactly 252 bars; the first version needed 260."""
+    px, sectors = _universe()
+    _add_pullback_name(px, sectors)
+    px = px.iloc[-252:]
+    board = build_idea_board(px, sector_map=sectors, momentum_ranked=["TEC0"], regime="bear")
+    assert board is not None
+    assert board["market_state"] == "risk_off"
+    assert "NVPB" in [r["symbol"] for r in board["screens"]["pullback_support"]]
+
+
+def test_a_missing_board_is_loud_on_the_pm_card() -> None:
+    from trading.agents.pm import _format_idea_sources
+
+    ctx = {
+        "candidate_ladder": {
+            "ranked": [{"symbol": "A"}],
+            "selected_mechanical": ["A"],
+            "idea_board_unavailable": "only 100 bars, need 230",
+        }
+    }
+    plan = _candidate_review_plan(ctx, stocks=("A",), held=frozenset(), excluded=frozenset())
+    lines = _format_idea_sources({"candidate_review_plan": plan, "weights": {}})
+    assert lines and "idea board missing" in lines[0] and "100 bars" in lines[0]

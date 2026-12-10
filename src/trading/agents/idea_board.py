@@ -37,7 +37,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-MIN_BARS = 260
+# The live runner loads exactly 252 bars (one trading year). The first
+# version required 260 and so returned None on every live run, silently
+# (2026-12-10). Every window below fits inside 230 bars.
+MIN_BARS = 230
 
 SOURCES = (
     "momentum_slow",
@@ -240,7 +243,7 @@ def screen_pullback_support(px: pd.DataFrame, sector_map: dict[str, str], n: int
         sma200 = float(p.iloc[-200:].mean())
         sma200_prev = float(p.iloc[-221:-21].mean())
         sma50 = float(p.iloc[-50:].mean())
-        r12 = last / float(p.iloc[-253]) - 1
+        r12 = last / float(p.iloc[-min(len(p), 253)]) - 1  # ~12m, or the full window
         hi = float(p.iloc[-252:].max())
         off_high = 1 - last / hi
         if not (r12 > 0 and sma200 > sma200_prev and 0.10 <= off_high <= 0.35):
@@ -332,6 +335,18 @@ def screen_defensive(px: pd.DataFrame, sector_map: dict[str, str], n: int) -> li
         )
         for s, v in cand.items()
     ]
+
+
+def unavailable_reason(prices: pd.DataFrame | None) -> str | None:
+    """Why ``build_idea_board`` would return None, in words for a log/card."""
+    if prices is None or getattr(prices, "empty", True):
+        return "no price frame"
+    px = _clean(prices)
+    if px.shape[0] < MIN_BARS:
+        return f"only {px.shape[0]} bars, need {MIN_BARS}"
+    if px.shape[1] < 20:
+        return f"only {px.shape[1]} names with complete history, need 20"
+    return None
 
 
 def build_idea_board(
