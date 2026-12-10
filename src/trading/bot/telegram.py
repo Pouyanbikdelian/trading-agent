@@ -2801,8 +2801,106 @@ def _cmd_health() -> str:
     )
 
 
+def _auto_rebaseline_for_cycle() -> str | None:
+    """Re-stamp the kill-switch baselines before a ``/cycle`` when, and only
+    when, nothing but the pinned book changed and there is no loss to hide.
+
+    The identity gate (``RiskManager._baseline_book_reason``) blocks every
+    cycle after a ``/hold`` change, a pinned buy/sell, or a scope switch,
+    because a capital transfer between the account and the desk must not
+    read as a return. That is right when the desk holds positions: a
+    transfer in could mask a real loss. It is pure friction when the desk
+    is flat — cash cannot have lost money to the market, so there is
+    nothing a reset could erase. 2026-12-10: a flat desk spent a full PM
+    run producing a non-executable review for exactly this reason.
+
+    So: auto-reset iff the identity or scope differs AND the managed book
+    holds zero positions. Anything else stays a manual ``/baseline reset``.
+    Never clears a halt; always audited in ``baseline_resets.jsonl`` with
+    ``actor=auto_cycle``. Returns a one-line note for the reply, or None.
+    """
+    from trading.risk.halt_file import (
+        BaselineResetError,
+        read_halt_state,
+        reset_equity_baseline,
+    )
+
+    try:
+        state = read_halt_state(settings.state_dir)
+    except Exception:
+        return None
+    if state.equity_high_watermark <= 0 and state.daily_equity_open <= 0:
+        return None
+    snap = _latest_account_snapshot()
+    if snap is None:
+        return None
+    ccy = str(getattr(snap, "base_currency", "") or "").upper()
+    if not ccy or float(getattr(snap, "equity", 0.0) or 0.0) <= 0:
+        return None
+    try:
+        from trading.runner.holds import load_holds
+        from trading.runner.managed_account import managed_view
+
+        view = managed_view(
+            snap,
+            load_holds(settings.state_dir, strict=True),
+            fx_rates=getattr(snap, "fx_rates", None) or {},
+        )
+        desk = view.account
+    except Exception as exc:
+        logger.bind(component="bot").warning(f"auto-rebaseline: valuation refused: {exc}")
+        return None
+
+    stored_scope = str(state.baseline_scope or "account")
+    identity = state.baseline_book_identity
+    if stored_scope == desk.scope and (
+        identity == desk.risk_book_identity or (identity is None and desk.scope == "account")
+    ):
+        return None  # baseline already describes this book
+
+    open_positions = [
+        k
+        for k, p in (desk.positions or {}).items()
+        if abs(float(getattr(p, "quantity", 0) or 0)) > 0
+    ]
+    if open_positions:
+        return (
+            "⚠️ Pinned book changed while the desk holds "
+            f"{len(open_positions)} position(s), so the baseline was NOT auto-reset "
+            "(a transfer could hide a real loss). Check `/baseline`, then "
+            "`/baseline reset` if it's only the pin change."
+        )
+
+    try:
+        before, _after = reset_equity_baseline(
+            settings.state_dir,
+            equity=float(desk.equity),
+            currency=ccy,
+            observed_at=snap.ts,
+            reason="auto: pinned-book identity changed, desk flat (0 positions)",
+            actor="auto_cycle",
+            scope=desk.scope,
+            snapshot=desk,
+        )
+    except BaselineResetError as e:
+        return f"⚠️ auto baseline reset refused — {e}. Use `/baseline` to check."
+    except Exception as e:
+        logger.bind(component="bot").exception("auto baseline reset failed")
+        return f"⚠️ auto baseline reset failed: `{type(e).__name__}`. Use `/baseline reset`."
+    return (
+        "📐 Baseline auto-reset (desk flat, only the pinned book changed): "
+        f"`{before.daily_equity_open:,.2f}` → `{float(desk.equity):,.2f} {ccy}`."
+    )
+
+
 def _cmd_cycle_now() -> str:
     r"""``/cycle`` — execute normally, or review-only when risk is halted."""
+    note = _auto_rebaseline_for_cycle()
+    reply = _cycle_now_reply()
+    return f"{note}\n\n{reply}" if note else reply
+
+
+def _cycle_now_reply() -> str:
     sd = settings.state_dir
     trigger_path = sd / "trigger_now.flag"
     sd.mkdir(parents=True, exist_ok=True)

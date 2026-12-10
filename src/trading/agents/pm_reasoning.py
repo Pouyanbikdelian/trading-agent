@@ -94,6 +94,29 @@ def _candidate_review_plan(
     mechanical = [s for s in selected if s in eligible]
     # Review several alternatives even when the PM rejects a permitted pick.
     alternatives = [s for s in eligible if s not in selected][: max(3, len(blocked))]
+    board = ladder.get("idea_board")
+    if isinstance(board, dict) and board.get("screens"):
+        # The idea board replaces "momentum + 3 more momentum names" with
+        # slot-limited picks from every screen; in risk-off the momentum
+        # core gets fewer mandatory slots. See agents/idea_board.py.
+        from trading.agents.idea_board import required_from_board
+
+        required, by_source = required_from_board(
+            board, allowed=allowed, mechanical=list(dict.fromkeys(selected))
+        )
+        mechanical_kept = [s for s in mechanical if s in required]
+        return {
+            "blocked_mechanical": blocked,
+            "eligible_ranked": eligible,
+            "mechanical_to_review": mechanical_kept,
+            "mechanical_deprioritized": [s for s in mechanical if s not in required],
+            "alternatives_to_review": [s for s in required if s not in mechanical_kept],
+            "review_by_source": by_source,
+            "market_state": board.get("market_state"),
+            "board_warnings": list(board.get("warnings") or []),
+            "required_symbols": required,
+            "note": "Ideas come from several independent screens (see candidate_ladder.idea_board). Review each with its screen's facts; select only with a current thesis and risk budget. Cash needs an explicit comparison. These are review candidates, not orders.",
+        }
     return {
         "blocked_mechanical": blocked,
         "eligible_ranked": eligible,

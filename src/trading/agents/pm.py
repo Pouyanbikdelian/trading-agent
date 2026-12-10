@@ -220,6 +220,25 @@ PM_CHARTER = (
     "the ladder is absent this cycle, say so in your rationale and prefer "
     "cash over re-picking the existing book by default.\n"
     "\n"
+    "IDEA BOARD (momentum is ONE input, not the answer): "
+    "candidate_ladder.idea_board holds independent screens computed in code: "
+    "momentum_slow (the tested core), momentum_fast_rel (3-month strength vs "
+    "own sector), pullback_support (intact long-term uptrend, 10-35% off the "
+    "high, sitting on its 200d/50d average, turning up), sector_rotation "
+    "(not-yet-extended names in sectors whose leadership is accelerating) and "
+    "defensive_lowvol. market_statistics says whether the market is rotating: "
+    "breadth, new highs vs lows, sector leadership rank correlation (low or "
+    "negative = leadership changing) and momentum_factor_1m (negative = trend "
+    "leaders now lagging). market_state (risk_on/neutral/risk_off, bear regime "
+    "sleeve forces risk_off) sets how many names of each screen you must "
+    "review: candidate_review_plan.review_by_source. When rotation evidence is "
+    "present, a momentum name needs an explicit reason why ITS trend survives "
+    "the rotation; a pullback or rotation name needs a reason why support "
+    "holds (cross-check headlines, economy and sector_momentum). Prefer a "
+    "book that draws on more than one screen unless the evidence says "
+    "otherwise, and say in the rationale which screen each pick came from. "
+    "Board names are on-list, not off-ladder exceptions.\n"
+    "\n"
     "REPLACEMENT REVIEW: candidate_review_plan lists eligible names after "
     "operator holds, exclusions and universe checks. An excluded mechanical "
     "pick does not consume a slot: review the next eligible ranked alternatives. "
@@ -1437,6 +1456,12 @@ def run_agent_pm(
         for r in (ladder_payload.get("ranked") or [])
         if isinstance(r, dict)
     }
+    # Idea-board names are screened in code with their facts attached, so
+    # they are on-list, not creative exceptions needing paperwork.
+    if ladder_syms:
+        from trading.agents.idea_board import idea_symbols
+
+        ladder_syms |= idea_symbols(ladder_payload.get("idea_board"))
     opened_names = sorted(set(new_holdings) - set(prior_holdings))
     off_ladder_targets = (
         sorted(s for s in weights if s not in ladder_syms and s not in UNIVERSE)
@@ -1874,6 +1899,43 @@ def format_account_translation(
     return lines
 
 
+_SOURCE_LABEL = {
+    "momentum_slow": "momentum",
+    "momentum_fast_rel": "fast rel-strength",
+    "pullback_support": "pullback to support",
+    "sector_rotation": "sector rotation",
+    "defensive_lowvol": "defensive",
+}
+
+
+def _format_idea_sources(result: dict[str, Any]) -> list[str]:
+    """Which screens the reviewed names and the chosen book came from.
+
+    Without this line a book drawn only from momentum looks identical to
+    one that weighed every screen and still chose momentum.
+    """
+    plan = result.get("candidate_review_plan") or {}
+    by_source = plan.get("review_by_source") if isinstance(plan, dict) else None
+    if not isinstance(by_source, dict) or not by_source:
+        return []
+    weights = result.get("weights") or {}
+    reviewed = " · ".join(f"{_SOURCE_LABEL.get(k, k)} {len(v)}" for k, v in by_source.items() if v)
+    picked = []
+    for k, syms in by_source.items():
+        chosen = [s for s in syms if s in weights]
+        if chosen:
+            picked.append(f"{_SOURCE_LABEL.get(k, k)}: {', '.join(chosen)}")
+    state = plan.get("market_state") or "?"
+    out = [f"🔎 Ideas reviewed ({state}): {reviewed}"]
+    out.append("   picked from " + ("; ".join(picked) if picked else "none of the screens"))
+    for w in plan.get("board_warnings") or []:
+        out.append(f"   ⚠️ _{w}_")
+    deprior = plan.get("mechanical_deprioritized") or []
+    if deprior:
+        out.append(f"   momentum picks not mandatory this cycle: {', '.join(deprior)}")
+    return out
+
+
 def format_pm_digest(
     result: dict[str, Any],
     book: dict[str, Any] | None = None,
@@ -1956,6 +2018,7 @@ def format_pm_digest(
         )
     if result.get("stale_marks"):
         lines.append(f"_(marked from stored closes: {', '.join(result['stale_marks'])})_")
+    lines.extend(_format_idea_sources(result))
 
     lines.append("")
     lines.append("*Target weights:*")

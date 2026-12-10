@@ -4035,6 +4035,23 @@ class Cycle:
             sectors = self._resolve_sector_map(mapped, cfg, announce_missing=False) or {}
             snapshot["shadow_sector_map"] = {k.split(":")[-1]: v for k, v in sectors.items()}
             snapshot["quote_currencies"] = {i.symbol: i.currency for i in universe_instruments}
+            # Several independent idea screens beside the momentum ranking.
+            # Best-effort: a failure costs the PM the extra ideas, never the
+            # snapshot (2026-12-10: two months of the same momentum names).
+            try:
+                from trading.agents.idea_board import build_idea_board
+                from trading.portfolio.regime_sleeve import read_state as _regime_state
+
+                board = build_idea_board(
+                    prices,
+                    sector_map=snapshot["shadow_sector_map"],
+                    momentum_ranked=[str(s).split(":")[-1].upper() for s, _ in ranked],
+                    regime=str(_regime_state(self._state_dir()).get("regime") or "") or None,
+                )
+                if board:
+                    snapshot["idea_board"] = board
+            except Exception:
+                logger.bind(component="cycle").exception("idea board failed; ladder only")
         return ranked, snapshot
 
     def _entry_percentiles(self, prices: pd.DataFrame, window: int = 252) -> dict[str, float]:
