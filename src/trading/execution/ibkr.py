@@ -49,6 +49,23 @@ from trading.execution.base import (
     OrderNotSentError,
 )
 
+#: Since ~December 2026 IBKR delivers the per-currency ledger lines in
+#: ``accountValues`` as ``$LEDGER-CashBalance``, ``$LEDGER-ExchangeRate``
+#: and so on, instead of the bare ``CashBalance`` / ``ExchangeRate``.
+#: Matching only the bare names silently emptied both ``get_balances`` and
+#: ``get_fx_rates`` — the managed (desk) valuation then refused every
+#: snapshot, which blinded the kill switches and blocked /baseline and
+#: every cycle (2026-12-18). Accept both spellings.
+_LEDGER_PREFIX = "$LEDGER-"
+
+
+def _ledger_tag(row: Any) -> tuple[str | None, bool]:
+    """``(tag without the ledger prefix, whether it carried one)``."""
+    tag = getattr(row, "tag", None)
+    if isinstance(tag, str) and tag.startswith(_LEDGER_PREFIX):
+        return tag[len(_LEDGER_PREFIX) :], True
+    return tag, False
+
 
 class BrokerTimeoutError(BrokerError):
     """Raised when an IBKR API call exceeds its timeout budget.
@@ -1004,16 +1021,24 @@ class IbkrBroker(Broker):
         """
         self._ensure_connected()
         raw = self._bounded("accountValues", self._ib.accountValues)
-        out: dict[str, float] = {}
+        # One value per (account, currency). IBKR may send the same ledger
+        # line both bare and ``$LEDGER-``-prefixed; summing both would
+        # double the cash. The bare row wins when both are present.
+        plain: dict[tuple[str, str], float] = {}
+        ledger: dict[tuple[str, str], float] = {}
         for row in raw:
-            tag = getattr(row, "tag", None)
-            ccy = getattr(row, "currency", None) or "BASE"
-            if tag != "CashBalance":
+            name, prefixed = _ledger_tag(row)
+            if name != "CashBalance":
                 continue
+            ccy = getattr(row, "currency", None) or "BASE"
             try:
                 amount = float(getattr(row, "value", 0.0))
             except (TypeError, ValueError):
                 continue
+            key = (str(getattr(row, "account", "") or ""), str(ccy))
+            (ledger if prefixed else plain)[key] = amount
+        out: dict[str, float] = {}
+        for (_account, ccy), amount in {**ledger, **plain}.items():
             out[ccy] = out.get(ccy, 0.0) + amount
         return out
 
@@ -1027,11 +1052,16 @@ class IbkrBroker(Broker):
         (sizing was off by the USDCHF factor before 2026-07-14)."""
         self._ensure_connected()
         raw = self._bounded("accountValues", self._ib.accountValues)
-        out: dict[str, float] = {}
+        plain: dict[str, float] = {}
+        ledger: dict[str, float] = {}
+        currencies: set[str] = set()
         for row in raw:
-            if getattr(row, "tag", None) != "ExchangeRate":
-                continue
             ccy = getattr(row, "currency", None)
+            if ccy and ccy != "BASE":
+                currencies.add(str(ccy))
+            name, prefixed = _ledger_tag(row)
+            if name != "ExchangeRate":
+                continue
             if not ccy or ccy == "BASE":
                 continue
             try:
@@ -1039,7 +1069,20 @@ class IbkrBroker(Broker):
             except (TypeError, ValueError):
                 continue
             if rate > 0:
-                out[str(ccy)] = rate
+                (ledger if prefixed else plain)[str(ccy)] = rate
+        out = {**ledger, **plain}
+        # Say so ONCE when the account plainly holds foreign currencies
+        # but no rate could be read: on 2026-12-18 a renamed tag left this
+        # dict empty for days and the only symptom was a generic
+        # "No FX rate for pinned holdings" downstream.
+        foreign = sorted(c for c in currencies if c not in out)
+        if raw and len(currencies) > 1 and foreign and not getattr(self, "_fx_shape_warned", False):
+            self._fx_shape_warned = True
+            sample = sorted({str(getattr(r, "tag", "")) for r in raw})[:12]
+            logger.bind(broker=self.name).warning(
+                f"get_fx_rates: no ExchangeRate for {foreign} in {len(raw)} accountValues rows; "
+                f"tags seen include {sample}"
+            )
         return out
 
     # NOTE: ``get_fx_rate(base, quote)`` used to live here — a yfinance

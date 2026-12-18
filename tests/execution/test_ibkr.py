@@ -302,6 +302,61 @@ def test_get_account_folds_in_per_currency_cash(broker: IbkrBroker, fake_ib: _Fa
     assert snap.cash_by_currency == {"CHF": 815_000.0, "USD": 208_000.0}
 
 
+def test_fx_rates_read_ledger_prefixed_tags(broker: IbkrBroker, fake_ib: _FakeIb) -> None:
+    """Regression for 2026-12-18: IBKR started sending ``$LEDGER-ExchangeRate``
+    instead of ``ExchangeRate``. Matching only the bare tag returned ``{}``,
+    so the desk could not value its pinned USD holdings and refused every
+    snapshot, /baseline and every cycle."""
+    fake_ib._account_values = [
+        SimpleNamespace(tag="$LEDGER-ExchangeRate", value="1.00", currency="BASE"),
+        SimpleNamespace(tag="$LEDGER-ExchangeRate", value="1.00", currency="CHF"),
+        SimpleNamespace(tag="$LEDGER-ExchangeRate", value="0.7950", currency="USD"),
+        SimpleNamespace(tag="$LEDGER-CashBalance", value="1200", currency="USD"),
+    ]
+    assert broker.get_fx_rates() == {"CHF": 1.0, "USD": 0.795}
+
+
+def test_balances_read_ledger_prefixed_tags(broker: IbkrBroker, fake_ib: _FakeIb) -> None:
+    fake_ib._account_values = [
+        SimpleNamespace(tag="$LEDGER-CashBalance", value="40000", currency="CHF", account="U1"),
+        SimpleNamespace(tag="$LEDGER-CashBalance", value="1200", currency="USD", account="U1"),
+    ]
+    assert broker.get_balances() == {"CHF": 40_000.0, "USD": 1_200.0}
+
+
+def test_bare_and_prefixed_ledger_rows_are_not_double_counted(
+    broker: IbkrBroker, fake_ib: _FakeIb
+) -> None:
+    """If IBKR sends a ledger line both ways, cash must not double and the
+    bare row wins."""
+    fake_ib._account_values = [
+        SimpleNamespace(tag="CashBalance", value="1200", currency="USD", account="U1"),
+        SimpleNamespace(tag="$LEDGER-CashBalance", value="1200", currency="USD", account="U1"),
+        SimpleNamespace(tag="ExchangeRate", value="0.80", currency="USD", account="U1"),
+        SimpleNamespace(tag="$LEDGER-ExchangeRate", value="0.79", currency="USD", account="U1"),
+    ]
+    assert broker.get_balances() == {"USD": 1_200.0}
+    assert broker.get_fx_rates() == {"USD": 0.80}
+
+
+def test_missing_fx_rates_are_logged_once(broker: IbkrBroker, fake_ib: _FakeIb) -> None:
+    from trading.core.logging import logger
+
+    seen: list[str] = []
+    sink = logger.add(lambda m: seen.append(str(m)), level="WARNING")
+    try:
+        fake_ib._account_values = [
+            SimpleNamespace(tag="$LEDGER-Weird", value="1", currency="USD"),
+            SimpleNamespace(tag="NetLiquidation", value="1", currency="CHF"),
+        ]
+        assert broker.get_fx_rates() == {}
+        assert broker.get_fx_rates() == {}
+    finally:
+        logger.remove(sink)
+    hits = [m for m in seen if "no ExchangeRate" in m]
+    assert len(hits) == 1 and "USD" in hits[0]
+
+
 def test_get_account_survives_missing_accountValues(broker: IbkrBroker, fake_ib: _FakeIb) -> None:
     """A wedged/old gateway where accountValues raises must not break
     get_account — empty dict keeps the conservative fallback."""
