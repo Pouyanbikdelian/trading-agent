@@ -88,6 +88,25 @@ def test_every_condition_has_to_hold(analyst: dict, skeptic: dict, reason: str) 
     assert not out["passes"] and reason in out["why"]
 
 
+def test_big_demand_has_to_be_shown() -> None:
+    def check(row: dict[str, Any], demand: dict[str, Any], **told: Any) -> dict[str, Any]:
+        return cc.verdict(EVIDENCE, {**ANALYST, "demand": demand, **told}, SKEPTIC, FUND, row)
+
+    young = {"kind": "demand", "setup": "rising"}
+    booming = {"level": "booming", "proof": "orders doubled", "evidence": ["news1"]}
+    assert check(young, booming)["passes"]
+    assert "no proof of big demand" in check(young, {**booming, "evidence": ["x"]})["why"]
+    assert "no proof of big demand" in check(young, {"level": "steady"})["why"]
+    # A strong company doesn't need it, but nobody buys one that customers are leaving.
+    assert check({"kind": "rebound"}, {"level": "steady"})["passes"]
+    assert "fading" in check({"kind": "rebound"}, {"level": "fading"})["why"]
+    # Near its high there is no fall to explain, and a broken business still fails.
+    hot = {"kind": "demand", "setup": "momentum"}
+    assert check(hot, booming, why_cheap={"type": "not_cheap"})["passes"]
+    assert "not cheap" in check(young, booming, why_cheap={"type": "not_cheap"})["why"]
+    assert "structural" in check(hot, booming, why_cheap={"type": "structural"})["why"]
+
+
 def test_only_a_filing_makes_a_deal_signed_and_unsourced_deals_go() -> None:
     deals = {d["with"]: d["status"] for d in judge()["deals"]}
     assert deals == {"Globex": "signed", "Initech": "announced"}
@@ -169,7 +188,9 @@ def test_check_command_tells_the_whole_story(
     import pandas as pd
 
     days = pd.bdate_range(end=pd.Timestamp.now(tz="UTC").normalize(), periods=260)
-    closes = {"ACME": np.r_[np.full(250, 100.0), np.full(10, 60.0)], "SPY": np.full(260, 500.0)}
+    swing = np.where(np.arange(260) % 2 == 0, 0.01, 0.0)  # the S&P: up 1%, back, up 1%
+    fall = np.r_[np.full(250, 100.0), np.full(10, 60.0)]
+    closes = {"ACME": fall * (1 + 2 * swing), "SPY": 500 * (1 + swing)}
 
     class Cache:
         def __init__(self, path: Path) -> None: ...
@@ -181,18 +202,30 @@ def test_check_command_tells_the_whole_story(
     monkeypatch.setattr("trading.data.cache.ParquetCache", Cache)
     monkeypatch.setattr(
         "trading.data.fundamentals_source.ensure_fundamentals",
-        lambda path, symbols: {"ACME": FUND},
+        lambda path, symbols: {
+            "ACME": FUND.model_copy(
+                update={
+                    "gross_margin": 0.7,
+                    "profit_margin": 0.3,
+                    "fcf_margin": 0.3,
+                    "roe": 0.4,
+                    "revenue_growth": 0.2,
+                    "market_cap": 2e11,
+                }
+            )
+        },
     )
     monkeypatch.setattr(cc, "gather_evidence", lambda s, r, f: copy.deepcopy(EVIDENCE))
     monkeypatch.setattr(
         cc, "_default_llm", lambda system, prompt: SKEPTIC if system == cc.SKEPTIC else ANALYST
     )
     text = cc.check_on_request("ACME", tmp_path, tmp_path)
-    assert "Company check: Acme Inc" in text and "40% below its high" in text
+    assert "Company check: Acme Inc" in text and "41% below its high" in text
     assert "*Backbone:*" in text and "*Rivals:* Ajax" in text and "Globex leaves" in text
-    assert "Genuinely low starts at" not in text
-    closes["ACME"] = np.r_[np.full(250, 100.0), np.full(10, 80.0)]
-    assert "starts at 65.00" in cc.check_on_request("ACME", tmp_path, tmp_path)
+    assert "Rebound power 1.7" in text and text.endswith("Ready")
+    closes["ACME"] = fall * (1 + 0.5 * swing)
+    slow = cc.check_on_request("ACME", tmp_path, tmp_path)
+    assert "Not ready yet, it needs more rebound power (0.2, needs 1.5)" in slow
     saved = cc.load_check(tmp_path, "ACME")
     assert saved is not None and saved["passes"] and saved["drop_date"]
     assert "No prices" in cc.check_on_request("NOPE", tmp_path, tmp_path)

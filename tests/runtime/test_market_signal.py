@@ -67,23 +67,35 @@ def test_panic_counts_once_per_half_year() -> None:
     assert list(np.flatnonzero(path["panic"])) == [200]
 
 
+def test_the_kind_of_market_follows_the_alarm_and_the_fall() -> None:
+    assert last(CALM, 15.0)["phase"] == "calm"
+    nervous = last(np.r_[CALM, np.linspace(159, 131, 160)], 30.0)
+    assert nervous["risk"] and nervous["phase"] == "nervous" and nervous["off_high"] > -0.2
+    assert last(np.r_[CALM, np.linspace(159, 105, 160)], 30.0)["phase"] == "panic"
+    # Above the average again it is a recovery, however far the old high still is.
+    long_way = np.r_[CALM, np.linspace(159, 90, 100), np.full(150, 90.0), np.linspace(90, 110, 20)]
+    row = last(long_way, 20.0)
+    assert row["off_high"] < -0.2 and not row["risk"] and row["phase"] == "calm"
+
+
 class TestRun:
     def run(self, state: Path, sp: np.ndarray, vix: float = 30.0) -> dict:
         return ms.run(state, fetch=lambda: prices(sp, vix), now=NOW)
 
     def test_it_speaks_on_a_change_only(self, tmp_path: Path) -> None:
-        down = np.r_[CALM, np.linspace(159, 105, 160)]
+        down = np.r_[CALM, np.linspace(159, 131, 160)]
         assert self.run(tmp_path, CALM, 15.0)["alerts"] == []
         assert self.run(tmp_path, down)["alerts"] == ["risk"]
         assert self.run(tmp_path, down)["alerts"] == []
-        assert self.run(tmp_path, np.r_[down, np.linspace(106, 140, 30)])["alerts"] == ["clear"]
+        assert self.run(tmp_path, np.r_[down, np.linspace(132, 160, 30)])["alerts"] == ["clear"]
 
     def test_an_alarm_already_on_at_the_first_look_is_told(self, tmp_path: Path) -> None:
-        down = np.r_[CALM, np.linspace(159, 105, 160)]
+        down = np.r_[CALM, np.linspace(159, 131, 160)]
         state = self.run(tmp_path, down)
         assert state["alerts"] == ["risk"]
         text = ms.format_alert("risk", state)
         assert "41%" in text and "not a sell signal" in text and "/cycle" in text
+        assert "The plan now:" in text and "waits in cash" in text
         assert f"above {state['clear_above']:,.0f}" in text
 
     def test_panic_is_told_once_a_day(self, tmp_path: Path) -> None:
@@ -94,6 +106,21 @@ class TestRun:
         again = ms.run(tmp_path, fetch=lambda: feed, now=NOW)
         assert first["alerts"] == ["panic"] and again["alerts"] == []
 
+    def test_a_beaten_down_market_is_told_once_per_sell_off(self, tmp_path: Path) -> None:
+        down = np.r_[CALM, np.linspace(159, 131, 160)]
+        crash = np.r_[down, np.linspace(130, 110, 10)]
+        bounce = np.r_[crash, np.linspace(111, 129, 10)]
+        assert self.run(tmp_path, down)["alerts"] == ["risk"]
+        state = self.run(tmp_path, crash)
+        assert state["alerts"] == ["beaten"] and state["phase"] == "panic"
+        text = ms.format_alert("beaten", state)
+        assert "31% below its high" in text and "Up to 8 stocks" in text and "/cycle" in text
+        assert self.run(tmp_path, bounce)["phase"] == "nervous"
+        assert self.run(tmp_path, np.r_[bounce, np.linspace(128, 105, 10)])["alerts"] == []
+
+    def test_both_at_once_is_one_message(self, tmp_path: Path) -> None:
+        assert self.run(tmp_path, np.r_[CALM, np.linspace(159, 105, 160)])["alerts"] == ["beaten"]
+
     def test_too_little_data_is_an_error_not_a_calm_market(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="only 100 days"):
             self.run(tmp_path, CALM[:100])
@@ -102,7 +129,7 @@ class TestRun:
 
 
 def test_the_state_names_the_level_that_would_change_it(tmp_path: Path) -> None:
-    down = np.r_[CALM, np.linspace(159, 105, 160)]
+    down = np.r_[CALM, np.linspace(159, 131, 160)]
     on = ms.run(tmp_path, fetch=lambda: prices(down, 30.0), now=NOW)
     assert "Risk alarm ON" in ms.format_state(on)[0]
     assert f"{on['clear_above']:,.0f}" in "\n".join(ms.format_state(on))

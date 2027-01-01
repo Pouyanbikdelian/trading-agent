@@ -512,7 +512,9 @@ What it is and what was tested: [CONVICTION_DESK.md](CONVICTION_DESK.md).
 ```bash
 CYCLE_EVERY_WEEKS=0               # no scheduled cycle, PM run or debate
 DESK_STYLE=conviction             # classic = the old desk, unchanged
-GUARD_CONVICTION=alert            # optional, Yan's decision: trailing stops warn, not sell
+IDLE_FUND=QQQ                     # optional: waiting money in a normal market
+MAX_FUND_PCT=0.70                 # goes with IDLE_FUND; without it the fund is capped like a stock
+GUARD_CONVICTION=alert            # optional, Yan's decision: stop and position limit warn, not sell
 SEC_USER_AGENT=                   # optional: a name and email you choose, for SEC filings
 ```
 
@@ -524,6 +526,8 @@ SEC_USER_AGENT=                   # optional: a name and email you choose, for S
 - The event odds come from gamma-api.polymarket.com. If the VPS can't reach it, `/risk`
   says so; nothing else depends on it.
 - The shadow ledger gains four columns on first start (126 and 252 days). Old rows stay.
+- The "Desk online" card names the market, the plan and, if something is missing, which
+  setting the fund still needs.
 - Roll back: `DESK_STYLE=classic` and the old `CYCLE_EVERY_WEEKS`, then recreate
   `trader-live bot dashboard`.
 

@@ -1,23 +1,20 @@
 """Daily look for the owner's kind of trade. Free, and it never trades.
 
-Why (2027-01-01). The desk now runs when the owner asks, so a great company
-that falls 15% on a Tuesday would go unseen until the next time he happens to
-run a cycle. GEN was that trade: a sudden fall on news, bought within days. The
-study behind ``agents/conviction.py`` found no cost in waiting up to twenty
-sessions after such a drop, so a once-a-day message is early enough.
+Why (2027-01-01). The desk now runs when the owner asks, so a strong company
+that is beaten down and ready to rebound would go unseen until the next time he
+happens to run a cycle.
 
 After the evening price refresh this rebuilds the conviction board from the
 local cache, tops up company accounts for the few names that need it, saves the
 board for the agents, and sends one message when something is NEW:
 
-* a watchlist name that got cheap (25% below its high), genuinely low (35%) or
-  dropped suddenly;
-* a best-in-class name after a sudden drop: in full when it qualifies for full
-  size, by name only when it does not;
-* a holding whose plan has run its course (old high reached, or a year held).
+* a company that became ready to buy, of any of the three kinds, and again when
+  it is heavily beaten down (half its price gone);
+* a holding whose plan has run its course (old high reached, or its time is up).
 
-Each is announced once. The weaker "on sale" screen is on ``/board`` but never
-pushes. No model is called.
+Each is announced once. ``/board`` shows the whole list, including what the
+owner's other watchlist names are still waiting for, and the stocks with big
+demand that are only bought in a normal market. No model is called.
 """
 
 from __future__ import annotations
@@ -31,8 +28,9 @@ from typing import Any
 
 import pandas as pd
 
-from trading.agents import conviction
+from trading.agents import conviction, market_plan
 from trading.core.logging import logger
+from trading.runtime import rule_record
 
 STATE_FILENAME = "conviction_scan.json"
 SCHEDULE_TIMEZONE = "America/New_York"
@@ -40,6 +38,8 @@ SCHEDULE_HOUR = 19  # after the 17:40 price refresh has finished
 SCHEDULE_MINUTE = 5
 REMEMBER_DAYS = 60
 MAX_NEW = 8
+#: Index members whose accounts are looked up per evening until all are known.
+LEARN_PER_DAY = 60
 
 
 def build_board(state_dir: Path, data_dir: Path) -> dict[str, Any]:
@@ -52,7 +52,9 @@ def build_board(state_dir: Path, data_dir: Path) -> dict[str, Any]:
         return None if series is None else series.iloc[-260:]
 
     closes: dict[str, pd.Series] = {}
-    for instrument in load_universe(os.getenv("UNIVERSE", "sp500")):
+    names = load_universe(os.getenv("UNIVERSE", "sp500"))
+    _learn_sizes(data_dir, [i.symbol.upper() for i in names])
+    for instrument in names:
         series = load(instrument.symbol)
         if series is not None and not series.empty:
             closes[instrument.symbol.upper()] = series
@@ -64,7 +66,77 @@ def build_board(state_dir: Path, data_dir: Path) -> dict[str, Any]:
         refresh=True,
     )
     conviction.save_board(state_dir, board)
+    if not board.get("unavailable"):
+        _keep_score(state_dir, data_dir, board, closes, load("SPY"))
     return board
+
+
+def _learn_sizes(data_dir: Path, members: list[str]) -> None:
+    """Look up index members nobody has asked about yet, a few every evening.
+
+    A solid winner is recognised by what it is worth, and on the day this was
+    written most index members had no accounts on file.
+    """
+    from trading.data.fundamentals_source import ensure_fundamentals, read_fundamentals_cache
+
+    path = Path(data_dir) / "fundamentals.parquet"
+    try:
+        known = read_fundamentals_cache(path)
+        first = [s for s in conviction.LARGEST if s in members]
+        unknown = [s for s in dict.fromkeys([*first, *members]) if s not in known]
+        if unknown:
+            ensure_fundamentals(path, unknown[:LEARN_PER_DAY], budget_s=120)
+    except Exception:
+        logger.bind(component="conviction_scan").exception("company sizes not updated")
+
+
+def _keep_score(
+    state_dir: Path,
+    data_dir: Path,
+    board: dict[str, Any],
+    closes: dict[str, pd.Series],
+    bench: pd.Series | None,
+) -> None:
+    """Write down tonight's cases for ``/rule``. Never costs the board."""
+    from trading.data.fundamentals_source import read_fundamentals_cache
+    from trading.memory.store import MemoryStore
+
+    if bench is None:
+        return
+    try:
+        funds = read_fundamentals_cache(Path(data_dir) / "fundamentals.parquet")
+        market = market_plan.current(state_dir).phase
+        tonight = rule_record.cases(board, closes, bench, funds, market=market)
+        mem = MemoryStore(Path(state_dir) / "memory")
+        try:
+            added = sum(
+                rule_record.record(mem, origin, picked=picked, passed=passed, market=market)
+                for origin, (picked, passed) in tonight.items()
+            )
+        finally:
+            mem.close()
+        logger.bind(component="conviction_scan").info(f"{added} new case(s) for the rules' record")
+    except Exception:
+        logger.bind(component="conviction_scan").exception("the rules' record was not updated")
+
+
+def monthly_report(state_dir: Path, *, now: datetime | None = None) -> str:
+    """``/rule`` as a message, once a month and only when there is a result."""
+    from trading.memory.store import MemoryStore
+
+    now = now or datetime.now(tz=timezone.utc)
+    announced, key = _load(state_dir), f"rule:{now:%Y-%m}"
+    if key in announced:
+        return ""
+    mem = MemoryStore(Path(state_dir) / "memory")
+    try:
+        if not any(rule_record.results(mem, o, least_days=63) for o in rule_record.TITLES):
+            return ""
+        text = rule_record.format_report(mem)
+    finally:
+        mem.close()
+    _save(state_dir, {**announced, key: now.isoformat()}, now)
+    return text
 
 
 def _load(state_dir: Path) -> dict[str, str]:
@@ -93,12 +165,12 @@ def whats_new(
     cutoff = (now - timedelta(days=REMEMBER_DAYS)).isoformat()
     announced = {k: t for k, t in _load(state_dir).items() if t >= cutoff}
     fresh: list[dict[str, Any]] = []
-    for source in ("watchlist", "sudden_drop"):
+    for source in conviction.SOURCES:
         for row in board["screens"].get(source) or []:
-            # A watchlist name is told again when it goes from cheap to low.
-            level = "low" if row["off_52w_high"] <= conviction.DEEP else "cheap"
-            stage = level if source == "watchlist" else ""
-            key = f"{row['symbol']}:{row.get('drop_date') or 'zone'}:{stage}"
+            # The same company near its high, after a fall and at half price is three stories.
+            why = "momentum" if row["setup"] == "momentum" else ""
+            why = "heavy" if row["off_52w_high"] <= conviction.HEAVY else why
+            key = f"{row['symbol']}:ready:{why}"
             if key not in announced:
                 fresh.append(row)
                 announced[key] = now.isoformat()
@@ -126,7 +198,7 @@ def run(state_dir: Path, data_dir: Path, *, now: datetime | None = None) -> dict
     found = whats_new(board, Path(state_dir), now=now)
     logger.bind(component="conviction_scan").info(
         f"{len(found['new'])} new, {len(found['due'])} plan(s) due, "
-        f"{len(board['screens']['sudden_drop'])} in the tested setup"
+        f"{sum(map(len, board['screens'].values()))} ready to buy"
     )
     return found
 
@@ -134,50 +206,53 @@ def run(state_dir: Path, data_dir: Path, *, now: datetime | None = None) -> dict
 # -------------------------------------------------------------------- format
 
 
+WHEN = {
+    "dip": "on a dip, no signal needed",
+    "oversold": "extreme selling in the last two weeks",
+    "rising": "already rising again",
+    "momentum": "near its high and rising",
+}
+
+
 def _row_lines(row: dict[str, Any]) -> list[str]:
-    parts = [f"`{row['symbol']}`"]
-    if row.get("name"):
-        parts[0] += f" {row['name']}"
-    if row.get("drop_vs_spy") is not None:
-        parts.append(f"{row['drop_vs_spy']:+.0%} vs the S&P around {row['drop_date']}")
+    parts = [f"`{row['symbol']}`" + (f" {row['name']}" if row.get("name") else "")]
+    parts.append(conviction.KINDS[row["kind"]])
     parts.append(f"{-row['off_52w_high']:.0%} below its high")
-    if row.get("since_drop") is not None:
-        parts.append(f"{row['since_drop']:+.0%} since the drop")
-    share = row.get("quality_share")
-    misses = ", ".join(row.get("quality_failed") or [])
-    quality = (
+    if row.get("rebound_power") is not None:
+        parts.append(f"rebound power {row['rebound_power']:.1f}")
+    lines = [" · ".join(parts)]
+    share, misses = row.get("quality_share"), ", ".join(row.get("quality_failed") or [])
+    detail = [WHEN[row["setup"]]] if row["setup"] else []
+    detail.append(
         "no accounts on file"
         if share is None
         else f"passes {share:.0%} of the quality tests" + (f" (misses {misses})" if misses else "")
     )
-    size = (
-        "genuinely low"
-        if row["full_size"]
-        else f"half size at most; genuinely low from {row['buy_zone_below']:,.2f}"
-        if row["off_52w_high"] > conviction.DEEP
-        else "half size at most"
-    )
-    return [" · ".join(parts), f"   {quality} · {size}"]
+    if row.get("sales_growth") is not None:
+        detail.append(f"sales {row['sales_growth']:+.0%}")
+    if row["setup"] == "momentum":
+        detail.append(f"{row['ret_6m']:+.0%} in six months")
+    lines.append("   " + " · ".join(detail))
+    marks = [f"{k} {row[k]:,.2f}" for k in ("support", "resistance") if row.get(k)]
+    if marks:
+        lines.append(f"   last turned at: {', '.join(marks)} (now {row['last']:,.2f})")
+    return lines
 
 
-def format_found(found: dict[str, Any]) -> str:
+def format_found(found: dict[str, Any], plan: market_plan.Plan | None = None) -> str:
     """The evening message, or '' when there is nothing to say."""
     lines: list[str] = []
-    told = [r for r in found["new"] if r["full_size"] or r["source"] == "watchlist"]
-    minor = [r for r in found["new"] if r not in told]
     if found["new"]:
-        lines.append("🎯 *New on the buy list*")
-        for row in told[:MAX_NEW]:
+        lines.append("🎯 *New on the list: ready to buy by the rules*")
+        for row in found["new"][:MAX_NEW]:
             lines += _row_lines(row)
-        if len(told) > MAX_NEW:
-            lines.append(f"_and {len(told) - MAX_NEW} more on `/board`_")
-        if minor:
-            names = ", ".join(f"{r['symbol']} {r['off_52w_high']:.0%}" for r in minor[:12])
-            lines.append(f"Also fell, but not low enough or small (half size at most): {names}")
+        if len(found["new"]) > MAX_NEW:
+            lines.append(f"_and {len(found['new']) - MAX_NEW} more on `/board`_")
+        if plan is not None:
+            lines += ["", f"*Market: {plan.title}.* {plan.do.format(fund=market_plan.fund_name())}"]
         lines.append(
-            "_Cheap and strong on paper. Nobody has checked yet why it fell. "
-            "`/check SYM` has Claude look into one company, `/pm run` into all of them. "
-            "You have about four weeks: waiting did not cost anything in the past._"
+            "_Nobody has checked yet why it fell. `/check SYM` has Claude look into one company, "
+            "`/cycle` into all of them, and then you decide._"
         )
     if found["due"]:
         lines += ([""] if lines else []) + ["📌 *A plan has run its course*"]
@@ -196,11 +271,13 @@ def format_board(board: dict[str, Any] | None) -> str:
     """``/board``: the whole list, from disk, free."""
     if board is None:
         return "No board yet. It is built every weekday evening after the price refresh."
-    lines = [f"🎯 *Conviction board* · prices of {board['as_of']} · market {board['market_state']}"]
+    lines = [f"🎯 *Board* · prices of {board.get('as_of', 'an unknown day')}"]
     titles = {
-        "watchlist": "*Your watchlist, 25% or more below the high*",
-        "sudden_drop": "*Best in class after a sudden drop*",
-        "on_sale": "*Best in class, 35% below the high, no sudden drop* (weaker)",
+        "watchlist": "*Ready, from your watchlist*",
+        "agents": "*Ready, named by the agents*",
+        "solid": "*Ready, solid winners*",
+        "fallen": "*Ready, after a hard fall*",
+        "momentum": "*Ready, big demand near the high*",
     }
     for source, title in titles.items():
         rows = (board.get("screens") or {}).get(source) or []
@@ -208,16 +285,35 @@ def format_board(board: dict[str, Any] | None) -> str:
         for row in rows[:MAX_NEW]:
             lines += _row_lines(row)
         if not rows:
-            lines.append("  nothing right now")
+            lines.append("  nobody right now")
         elif len(rows) > MAX_NEW:
             lines.append(f"  _and {len(rows) - MAX_NEW} more_")
-    waiting = [
-        f"{r['symbol']} {r['off_52w_high']:.0%} (from {r['buy_zone_below']:,.0f})"
-        for r in board.get("watchlist_status") or []
-        if not r.get("setup")
-    ]
+    later = board.get("when_normal") or []
+    if later:
+        names = ", ".join(
+            f"`{r['symbol']}` {r['ret_6m']:+.0%}, power {r['rebound_power']:.1f}"
+            for r in later[:MAX_NEW]
+        )
+        lines += [
+            "",
+            "*Big demand near the high, bought only in a normal market*",
+            f"  {names}",
+            "  _Six-month rise and rebound power. Bought in a nervous market, such stocks made "
+            "+3% in a year, the Nasdaq +17%._",
+        ]
+    waiting = [r for r in board.get("watchlist_status") or [] if not r.get("setup")]
     if waiting:
-        lines += ["", f"*Watchlist, not cheap yet:* {', '.join(waiting)}"]
+        lines += ["", "*Your watchlist, not ready yet. What is missing:*"]
+        lines += [
+            f"`{r['symbol']}` {r['off_52w_high']:.0%}: {', '.join(r.get('waiting_for') or [])}"
+            for r in waiting
+        ]
+    lines += [
+        "",
+        "_Rebound power: how many times as much the stock rises as the S&P, on days the S&P "
+        f"rises. Under {conviction.POWER}, fallen companies did worse than the Nasdaq. "
+        "Support and resistance are for your own judgement, they did not help in the test._",
+    ]
     for warning in [*(board.get("warnings") or []), board.get("unavailable")]:
         if warning:
             lines.append(f"⚠️ _{warning}_")

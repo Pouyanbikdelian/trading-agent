@@ -170,10 +170,15 @@ CHARTERS: dict[str, str] = {
 CONVICTION_ROSTER: tuple[str, ...] = ("street", "scout", "creative")
 
 _BOARD_RULE = (
-    "candidate_ladder lists great companies that are cheap now: the owner's watchlist "
-    "first, then companies hit by sudden bad news. Work from it. The owner buys the best "
-    "business in its field when the price is genuinely low and holds it for about a year, so "
-    "a chart pattern is not an argument. Name ONE company as your prediction's subject. "
+    "candidate_ladder lists companies the desk may buy now, the owner's watchlist first, of "
+    "three kinds: solid (giants that keep winning, on a dip), rebound (strong companies after a "
+    "hard fall) and demand (sales growing fast: near its high with momentum, or a young company "
+    "rising again after a long fall). rebound_power says how hard a stock rises on days the S&P "
+    "rises. The owner holds for months or years, so a chart pattern is not an argument. Work "
+    "from the list, or bring a US-listed company that is missing when you can cite real, big "
+    "demand for it: orders, backlog, contracts, sales. Any theme can be the one, and that is "
+    "how a new one reaches the desk. Name ONE company by its ticker as your prediction's "
+    "subject. "
 )
 
 CONVICTION_CHARTERS: dict[str, str] = {
@@ -186,7 +191,8 @@ CONVICTION_CHARTERS: dict[str, str] = {
         "ratings, so quote none. Say what is priced in and what is not. " + _TAKE_SCHEMA
     ),
     "scout": (
-        "You are the Scout. Your question: who is putting real money behind this business? "
+        "You are the Scout. Your questions: where is demand really big right now, whatever the "
+        "theme, and who is putting real money behind it? "
         + _BOARD_RULE
         + "Look for committed money with a name on it: signed contracts, government and defence "
         "awards, capacity deals, a large partner taking a stake, management buying shares. "

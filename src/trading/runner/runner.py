@@ -329,13 +329,22 @@ def _add_conviction_targets(
     """Keep the watchlist and everything owned at a full year of prices.
 
     Six of the fifteen watchlist names are outside the S&P 500, so the refresh
-    never fetched them and no agent could judge them (2027-01-01).
+    never fetched them and no agent could judge them (2027-01-01). The same goes
+    for the agents' own ideas and the Nasdaq 100 members the S&P leaves out.
     """
-    from trading.agents.conviction import live_positions, load_book, watchlist_symbols
+    from trading.agents.conviction import (
+        live_positions,
+        load_book,
+        named_by_agents,
+        nasdaq_symbols,
+        watchlist_symbols,
+    )
 
     try:
         wanted = {
             *watchlist_symbols(settings.state_dir),
+            *named_by_agents(settings.state_dir),
+            *nasdaq_symbols(),
             *load_book(settings.state_dir),
             *(live_positions(settings.state_dir) or {}),
         }
@@ -1522,10 +1531,20 @@ class Runner:
         from trading.agents.conviction import enabled as conviction_style
 
         if conviction_style():
+            from trading.agents import market_plan
+
+            plan = market_plan.current(settings.state_dir)
             lines.append(
-                "*Style* · best-in-class companies at a low price, your watchlist first, held for "
-                "about a year"
+                "*Style* · a few great companies, held through the swings: solid winners, "
+                "rebounds and big demand"
             )
+            lines.append(
+                "*Market* · the reading comes in a few minutes, see `/risk`"
+                if plan.phase == "unknown"
+                else f"*Market* · {plan.title}. {plan.do.format(fund=market_plan.fund_name())}"
+            )
+            if warning := market_plan.setting_warning():
+                lines.append(f"*Waiting money* · {warning}")
         elif pm > 0:
             lines.append(
                 f"*Candidates* · momentum ranking of the {cfg.universe.upper()} "
@@ -2263,9 +2282,9 @@ class Runner:
             logger.bind(component="market_signal").exception("market signal failed")
 
     async def _run_conviction_scan_async(self) -> None:
-        """Free: great companies that just got cheap, and plans that are due."""
+        """Free: companies that became ready to buy, and plans that are due."""
         try:
-            from trading.agents import conviction
+            from trading.agents import conviction, market_plan
             from trading.runtime import conviction_scan
 
             if not conviction.enabled():
@@ -2273,9 +2292,13 @@ class Runner:
             found = await asyncio.to_thread(
                 conviction_scan.run, settings.state_dir, Path(settings.data_dir)
             )
-            text = conviction_scan.format_found(found)
-            if text:
-                self.alerts.info(text)
+            plan = market_plan.current(settings.state_dir)
+            for text in (
+                conviction_scan.format_found(found, plan),
+                conviction_scan.monthly_report(settings.state_dir),
+            ):
+                if text:
+                    self.alerts.info(text)
         except Exception:
             logger.bind(component="conviction_scan").exception("conviction scan failed")
 
@@ -2311,14 +2334,15 @@ class Runner:
     def _start_first_readings(self) -> None:
         """After a deploy, do not leave /risk and /board empty until tonight.
 
-        Both read public data only. The market signal also says at once when
-        the risk alarm is already on.
+        Both read public data only. Without a usable market reading the desk buys
+        nothing, and one written by an older version, or before a long stop of
+        the machine, is not usable. The market signal also says at once when the
+        risk alarm is already on.
         """
-        from trading.agents import conviction
-        from trading.runtime import market_signal
+        from trading.agents import conviction, market_plan
 
         async def _catch_up() -> None:
-            if market_signal.load(settings.state_dir) is None:
+            if market_plan.current(settings.state_dir).phase == "unknown":
                 await self._run_market_signal_async()
             if conviction.enabled() and conviction.load_board(settings.state_dir) is None:
                 await self._run_conviction_scan_async()

@@ -45,7 +45,7 @@ LlmFn = Callable[[str, str], dict[str, Any]]
 EvidenceFn = Callable[[str, dict[str, Any], Fundamentals | None], dict[str, Any]]
 
 DIRNAME = "company_checks"
-VERSION = 1
+VERSION = 2  #: 2 asks whether the demand is real
 CACHE_DAYS = 14
 #: Re-check early when the price has moved this far since the last check.
 RECHECK_MOVE = 0.15
@@ -59,9 +59,10 @@ NEWS_TOPICS = (
 )
 
 ANALYST = (
-    "You are the company analyst on a small desk that buys best-in-class businesses at a "
-    "genuinely low price and holds them for about a year. You judge ONE company. The price "
-    "screen already says it is cheap; your job is whether the business deserves to be owned.\n"
+    "You are the company analyst on a small desk that owns a handful of great companies and holds "
+    "them through the swings, for months or years. You judge ONE company. The price screen "
+    "already picked it, because it fell or, with setup=momentum in `price`, because it rises on "
+    "fast-growing sales. Your job is whether the business deserves to be owned.\n"
     "\n"
     "Work from `evidence`, where each item has an id. You may use general knowledge for how "
     "the industry works and who the rivals are. Every recent event, deal, contract, customer "
@@ -76,12 +77,16 @@ ANALYST = (
     "Size and fame are not the test. Name the rivals.\n"
     "2. Backbone: who pays, why they keep paying, what it would cost them to leave, and how "
     "much depends on one customer, supplier, patent or government.\n"
-    "3. Partners and deals that matter to the next two years of sales.\n"
-    "4. Why is it cheap? `temporary`: a one-off, a cycle or a scare that leaves the earning "
+    "3. Demand: is it real and big? `booming`: customers want more than the company can deliver, "
+    "and a figure shows it: orders, backlog, sold-out capacity, fast-growing sales. `steady` or "
+    "`fading` otherwise, `unclear` when the evidence does not say. A hot theme, a big market or "
+    "a rising price is not demand, and neither are sales that came with a company it bought.\n"
+    "4. Partners and deals that matter to the next two years of sales.\n"
+    "5. Why is it cheap? `temporary`: a one-off, a cycle or a scare that leaves the earning "
     "power intact. `market_wide`: it fell with everything else. `structural`: customers, "
-    "pricing or technology are moving against it. `unclear` when the evidence does not say. "
-    "Do not guess `temporary`.\n"
-    "5. What observable event would prove you wrong?\n"
+    "pricing or technology are moving against it. `not_cheap`: it stands near its high and "
+    "nothing went wrong. `unclear` when the evidence does not say. Do not guess `temporary`.\n"
+    "6. What observable event would prove you wrong?\n"
     "\n"
     "`conviction`: 5 = you would own it for a year without looking; 4 = strong, one real "
     "doubt; 3 = fine business, ordinary bet; 2 or 1 = pass. Most companies are a 3.\n"
@@ -90,9 +95,12 @@ ANALYST = (
     '{"best_in_class": "leader|co_leader|follower|unclear", "leads_in": "<what, against whom>", '
     '"rivals": ["<name>"], "backbone": "<2-3 sentences>", '
     '"dependence": "<biggest single dependence, with the figure if the evidence has one>", '
+    '"demand": {"level": "booming|steady|fading|unclear", "proof": "<the figure, one line>", '
+    '"evidence": ["<id>"]}, '
     '"deals": [{"with": "<who>", "what": "<one line>", "status": "signed|announced|rumour", '
     '"matters": "high|medium|low", "evidence": ["<id>"]}], '
-    '"why_cheap": {"type": "temporary|structural|market_wide|unclear", "cause": "<1-2 sentences>", '
+    '"why_cheap": {"type": "temporary|structural|market_wide|not_cheap|unclear", '
+    '"cause": "<1-2 sentences>", '
     '"evidence": ["<id>"]}, '
     '"case": "<2-3 sentences: why it should be worth more in a year>", '
     '"thesis_breakers": ["<observable event>"], "not_verified": ["<claim you could not source>"], '
@@ -101,15 +109,16 @@ ANALYST = (
 
 SKEPTIC = (
     "You are the skeptic. An analyst wants to buy this company because it is best in class and "
-    "cheap. You get the same evidence and the analyst's case. Your job is to find the reason it "
-    "deserves its low price. You are paid to be right, not to be negative: when the case holds, "
-    "say so.\n"
+    "either fell for a passing reason or rises on real demand. You get the same evidence and the "
+    "analyst's case. Your job is to find the reason it deserves its low price, or why the demand "
+    "will not last. You are paid to be right, not to be negative: when the case holds, say so.\n"
     "\n"
     "Check: is it really ahead of its rivals, or only bigger? Does the cause of the fall reach "
     "next year's customers, prices or technology? Do the cited items say what the analyst "
     "claims? Which deals are non-binding, tiny, circular (a supplier funding its own customer) "
-    "or just bank debt? What is the market seeing that the analyst is not? Is a rival the "
-    "better way to own the same idea?\n"
+    "or just bank debt? Did sales grow because customers buy more, or because it bought another "
+    "company? What is the market seeing that the analyst is not? Is a rival the better way to own "
+    "the same idea?\n"
     "\n"
     "`damage`: `none`, `repairable` (a bad year, then back), `permanent` (the earning power is "
     "lower for good) or `unknown`. `veto` only for a reason you could defend with evidence: "
@@ -229,8 +238,14 @@ def verdict(
     analyst: dict[str, Any],
     skeptic: dict[str, Any],
     fund: Fundamentals | None,
+    row: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The pass/fail rule, in code. Every condition has to hold."""
+    """The pass/fail rule, in code. Every condition has to hold.
+
+    A company of the kind ``demand`` is bought for its demand, so somebody has to
+    show that it is real. One that stands near its high needs no reason for a fall.
+    """
+    kind, setup = (row or {}).get("kind"), (row or {}).get("setup")
     rank = str(analyst.get("best_in_class") or "unclear")
     told = analyst.get("why_cheap")
     cheap: dict[str, Any] = told if isinstance(told, dict) else {}
@@ -238,6 +253,10 @@ def verdict(
     damage = str(skeptic.get("damage") or "unknown")
     a, s = _score(analyst.get("conviction")), _score(skeptic.get("conviction"))
     sourced = [e for e in cheap.get("evidence") or [] if e in evidence["evidence"]]
+    said = analyst.get("demand")
+    demand: dict[str, Any] = said if isinstance(said, dict) else {}
+    level = str(demand.get("level") or "unclear")
+    shown = [e for e in demand.get("evidence") or [] if e in evidence["evidence"]]
     doubt = clip(str(skeptic.get("strongest_argument") or ""), 200)
 
     fails = []
@@ -245,12 +264,16 @@ def verdict(
         fails.append(f"vetoed: {skeptic.get('veto_reason') or doubt}")
     if rank not in ("leader", "co_leader"):
         fails.append(f"not best in class ({rank})")
-    if cause not in ("temporary", "market_wide"):
-        fails.append(f"the problem looks {cause}")
-    elif not sourced:
+    if cause == "structural" or (setup != "momentum" and cause not in ("temporary", "market_wide")):
+        fails.append(f"the problem looks {cause}".replace("_", " "))
+    elif not sourced and setup != "momentum":
         fails.append("no source for why it is cheap")
     if damage not in ("none", "repairable"):
         fails.append(f"damage looks {damage}")
+    if level == "fading":
+        fails.append("the demand is fading")
+    elif kind == "demand" and not (level == "booming" and shown):
+        fails.append(f"no proof of big demand ({level})")
     if min(a, s) < 3 or a + s < 7:
         fails.append(f"conviction too low (analyst {a}/5, skeptic {s}/5)")
 
@@ -272,6 +295,7 @@ def verdict(
         "rivals": [str(r)[:40] for r in (analyst.get("rivals") or [])][:5],
         "backbone": clip(str(analyst.get("backbone") or ""), 500),
         "dependence": clip(str(analyst.get("dependence") or ""), 250),
+        "demand": {"level": level, "proof": clip(str(demand.get("proof") or ""), 160)},
         "deals": _clean_deals(analyst.get("deals"), evidence["evidence"]),
         "why_cheap": {"type": cause, "cause": clip(str(cheap.get("cause") or ""), 300)},
         "case": clip(str(analyst.get("case") or ""), 500),
@@ -357,7 +381,8 @@ def check_company(
         ask = llm or _default_llm
         analyst = ask(ANALYST, json.dumps(payload, default=str))
         skeptic = ask(SKEPTIC, json.dumps({**payload, "analyst_case": analyst}, default=str))
-        return {**base, "ok": True, **verdict(evidence, analyst, skeptic, fund)}
+        judged = verdict(evidence, analyst, skeptic, fund, row)
+        return {**base, "ok": True, **judged}
     except Exception as exc:
         logger.bind(component="company_check", symbol=symbol).warning(f"check failed: {exc!r}")
         return {
@@ -413,7 +438,7 @@ def for_prompt(check: dict[str, Any]) -> dict[str, Any]:
     """What the PM needs to read, without the bookkeeping."""
     keep = (
         "role", "passes", "why", "thesis", "tier", "best_in_class", "leads_in", "backbone",
-        "dependence", "deals", "why_cheap", "case", "doubt", "damage", "better_rival",
+        "dependence", "demand", "deals", "why_cheap", "case", "doubt", "damage", "better_rival",
         "thesis_breakers", "conviction", "checked_at",
     )  # fmt: skip
     return {k: check[k] for k in keep if k in check}
@@ -425,7 +450,8 @@ def check_on_request(symbol: str, state_dir: Path, data_dir: Path) -> str:
     Typing the command is the approval for its two model calls. The result is
     also what the PM will read if it decides within the next two weeks.
     """
-    from trading.agents.conviction import DEEP, price_facts, setup_of
+    from trading.agents.conviction import kind_of, price_facts, setup_of, waiting_for
+    from trading.agents.market_plan import current
     from trading.core.types import AssetClass, Instrument
     from trading.data.cache import ParquetCache
     from trading.data.fundamentals_source import ensure_fundamentals
@@ -447,10 +473,16 @@ def check_on_request(symbol: str, state_dir: Path, data_dir: Path) -> str:
         return f"`{symbol}` has too little price history to judge."
     fund = ensure_fundamentals(Path(data_dir) / "fundamentals.parquet", [symbol]).get(symbol)
     drop = facts.pop("sudden_drop", None) or {}
+    kind, growth = kind_of(fund, facts["off_52w_high"]), fund.revenue_growth if fund else None
+    calm = current(state_dir).phase == "calm"
+    missing = waiting_for(facts, kind=kind, growth=growth, calm=calm)
     row = {
         "symbol": symbol,
         "name": fund.name if fund else None,
-        "setup": setup_of({**facts, "sudden_drop": drop}),
+        "kind": kind,
+        # Judged as what it would be bought as, also while the market says wait.
+        "setup": setup_of(facts, kind=kind, growth=growth),
+        "sales_growth": growth,
         "drop_vs_spy": drop.get("size_vs_spy"),
         "drop_date": drop.get("date"),
         "since_drop": drop.get("since_then"),
@@ -465,18 +497,35 @@ def check_on_request(symbol: str, state_dir: Path, data_dir: Path) -> str:
         if check["backbone"]:
             lines += ["", f"*Backbone:* {check['backbone']}"]
         cheap = check["why_cheap"]
-        lines.append(f"*Why it is cheap ({cheap['type'].replace('_', ' ')}):* {cheap['cause']}")
+        if cheap["type"] != "not_cheap":
+            lines.append(f"*Why it is cheap ({cheap['type'].replace('_', ' ')}):* {cheap['cause']}")
         if check["rivals"]:
             lines.append(f"*Rivals:* {', '.join(check['rivals'])}")
         if check["thesis_breakers"]:
             lines += ["*It would be wrong if:*", *(f"  • {t}" for t in check["thesis_breakers"])]
-    if facts["off_52w_high"] > DEEP:
-        lines += [
-            "",
-            f"_Genuinely low starts at {facts['buy_zone_below']:,.2f} (35% below the high). The "
-            "desk buys half size at most above that._",
-        ]
+    lines += ["", *price_lines(facts, missing, kind)]
     return "\n".join(lines)
+
+
+def price_lines(facts: dict[str, Any], missing: list[str], kind: str) -> list[str]:
+    """The price side in plain words: rebound power, timing, support, resistance."""
+    from trading.agents.conviction import KINDS
+
+    power, months = facts.get("rebound_power"), facts.get("months_since_high") or 0
+    lines = [f"*Price* (judged as: {KINDS[kind]})"]
+    if power is not None:
+        lines.append(
+            f"  Rebound power {power:.1f}: on days the S&P rises, it rises {power:.1f} times as much"
+        )
+    lines.append(
+        f"  {-facts['off_52w_high']:.0%} below its high of {facts['high_52w']:,.2f}, "
+        f"{months:.0f} months ago"
+    )
+    marks = [f"{k} {facts[k]:,.2f}" for k in ("support", "resistance") if facts.get(k)]
+    if marks:
+        lines.append(f"  Last turned at: {', '.join(marks)}")
+    lines.append(f"  Not ready yet, it needs {', and '.join(missing)}" if missing else "  Ready")
+    return lines
 
 
 _RANK = {"leader": "the leader", "co_leader": "one of the leaders"}
@@ -489,13 +538,21 @@ def format_check(
     mark = "✅" if check.get("passes") else "✖️"
     score = check.get("conviction") or {}
     marks = f" · analyst {score['analyst']}/5, skeptic {score['skeptic']}/5" if score else ""
-    off = (row or {}).get("off_52w_high")
-    below = f" · {-off:.0%} below its high" if off is not None and off < 0 else ""
+    from trading.agents.conviction import KINDS
+
+    off, label = (row or {}).get("off_52w_high"), KINDS.get(str((row or {}).get("kind")))
+    below = f" · {label}" if label else ""
+    below += f" · {-off:.0%} below its high" if off is not None and off < 0 else ""
+    if (row or {}).get("rebound_power"):
+        below += f" · rebound power {row['rebound_power']:.1f}"  # type: ignore[index]
     lines = [f"{mark} `{symbol}`{below}{marks}", f"   {clip(str(check.get('why') or ''), 220)}"]
     if check.get("best_in_class") in _RANK and check.get("leads_in"):
         lines.append(
             f"   {_RANK[check['best_in_class']].capitalize()}: {clip(check['leads_in'], 140)}"
         )
+    demand = check.get("demand") or {}
+    if demand.get("level") in ("booming", "fading") and demand.get("proof"):
+        lines.append(f"   Demand {demand['level']}: {clip(demand['proof'], 140)}")
     signed = [d for d in check.get("deals") or [] if d["matters"] in ("high", "medium")][:2]
     for deal in signed:
         lines.append(f"   🤝 {deal['with']}: {clip(deal['what'], 110)} ({deal['status']})")

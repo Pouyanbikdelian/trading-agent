@@ -528,11 +528,12 @@ def config_now(state_dir: Path) -> dict[str, Any]:
     # on 2026-08-07 ("I changed the sleeve and nothing happened"). A
     # config reporter that reports the config as it was at import time
     # would be worse than useless: confidently wrong.
-    from trading.agents import conviction
+    from trading.agents import conviction, market_plan
     from trading.agents.committee import active_agents
     from trading.core.config import get_settings
     from trading.runtime.guards import PRICE_SANITY_PCT, _env_f
     from trading.runtime.guards import enabled as guards_enabled
+    from trading.runtime.market_signal import load as load_market
 
     s = get_settings()
 
@@ -574,30 +575,69 @@ def config_now(state_dir: Path) -> dict[str, Any]:
         ),
     }
 
+    reading = load_market(Path(s.state_dir))
+    plan = market_plan.plan_for(reading)
     out["how_stocks_are_picked"] = {
         "desk_style": s.desk_style,
         "_styles": (
-            "conviction = best-in-class companies at a genuinely low price, the operator's "
-            "watchlist first, held for about a year. classic = the momentum ranking."
+            "conviction = around eight great companies at most, of three kinds: solid winners, "
+            "rebounds and big demand, held through the swings; waiting money in a Nasdaq 100 fund "
+            "or in cash, depending on the market. classic = the momentum ranking."
         ),
         "committee_voices": list(active_agents()),
         "company_checks_per_run": s.company_check_max,
         "_conviction_rules_in_code": {
-            "setup": (
-                f"at least {-conviction.DEEP:.0%} below the 52-week high and worth $20bn or more "
-                "for full size, best after a sudden drop against SPY in the last "
-                f"{conviction.SETUP_SESSIONS} sessions; from {-conviction.ON_SALE:.0%} at half size"
+            "solid_winner": (
+                f"worth ${conviction.GIANT / 1e9:.0f}bn or more, passes the quality tests, "
+                f"earned {conviction.LASTING:.0%} of sales or more in each of the last four years, "
+                f"{-conviction.SOLID_DIP:.0%} or more below its 52-week high. No signal needed"
+            ),
+            "rebound": (
+                f"passes the quality tests, {-conviction.FALLEN:.0%} or more below the high, "
+                f"rebound power {conviction.POWER} or more (on days the S&P rises, the stock "
+                f"rises that many times as much), and RSI at {conviction.OVERSOLD:.0f} or less "
+                "within two weeks or a price that is rising again"
+            ),
+            "big_demand": (
+                f"sales grow {conviction.DEMAND:.0%} or more, same rebound power, and either "
+                f"within {-conviction.NEAR_HIGH:.0%} of its high after rising "
+                f"{conviction.MOMENTUM:.0%} in six months (bought in a normal market only), or, "
+                f"for a company that fails the quality tests, the same fall, "
+                f"{conviction.LONG_FALL_MONTHS:.0f} months past the high and rising again. A "
+                "watchlist name may use the second way without the sales"
+            ),
+            "which_first": "the one with the most rebound power, stocks near their high last",
+            "where_names_come_from": (
+                "S&P 500, Nasdaq 100, the operator's watchlist, and companies the agents named"
             ),
             "a_new_name_needs": "a passed company check (two model calls: analyst, then skeptic)",
-            "a_holding_is_sold_only_when": (
-                "the price is back at its old high, a year has passed, or a company check says "
-                "the business is damaged. The position guards are separate and can still sell"
+            "size": (
+                f"{conviction.WEIGHT:.0%} of the desk's money, {conviction.PANIC_WEIGHT:.1%} in a "
+                f"panic, {conviction.MAX_WEIGHT:.0%} when it is {-conviction.HEAVY:.0%} or more "
+                "below its high. The operator scales proposals down himself (/approve 50)"
             ),
-            "most_names": conviction.MAX_NAMES,
-            "most_per_name": conviction.MAX_WEIGHT,
-            "most_per_name_at_half_size": conviction.MAX_WEIGHT_HALF,
-            "half_size_is_for": "less than 35% below the high, under $20bn, or losing money",
+            "most_stocks": (
+                f"{conviction.MAX_NAMES} at any time, the operator's own included: at most "
+                + ", ".join(
+                    f"{n} {conviction.KINDS[k]}" for k, n in conviction.MOST_PER_KIND.items()
+                )
+                + ". In a panic rebounds may take every free place. Never a goal: it buys only "
+                "what is really good"
+            ),
+            "a_holding_is_sold_only_when": (
+                "the price is back at its old high (no such target for what was bought near the "
+                "high), a year has passed, or two for a solid winner, or a company check says the "
+                "business is damaged. The position guards are separate and can still sell unless "
+                "GUARD_CONVICTION=alert"
+            ),
             "the_operators_own_shares": "checked and reported, never traded by the desk",
+        },
+        "the_market_now": {
+            "market": plan.title,
+            "what_the_desk_does": plan.do.format(fund=market_plan.fund_name()),
+            "where_we_are": market_plan.where_we_are(reading),
+            "fund_for_waiting_money": market_plan.fund_symbol() or "off (IDLE_FUND is not set)",
+            "fund_limit": s.max_fund_pct,
         },
         "_where_it_is_explained": "docs/CONVICTION_DESK.md",
     }
@@ -906,8 +946,8 @@ def operator_interface(state_dir: Path) -> dict[str, Any]:
             "say 'add NVDA to our watchlist' or use /watchlist add NVDA. "
             "The bot stages a change that applies once approved; "
             "it does not add a tradable universe member or place an order. "
-            "On a conviction desk the agents look at these names first, and one that gets "
-            "cheap is checked before any other and can then become a proposed purchase. "
+            "On a conviction desk the agents look at these names first, and one that is ready by "
+            "the rules is checked before any other and can then become a proposed purchase. "
             "/watchlist undo stages an approval-bound reversal of the last change."
         ),
         "stop a position being sold": (

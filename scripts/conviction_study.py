@@ -1,6 +1,11 @@
-"""Does "a great company, suddenly cheap" pay? The test behind agents/conviction.py.
+"""Does "a great company, suddenly cheap" pay? The desk's first rule, since replaced.
 
-The rule under test is the desk's own: a company that passes the quality tests
+``market_plan_study.py`` holds the rule in use and borrows the data loading from
+here. This rule looked good up to May 2025. The 33 purchases it made after that,
+followed to 31 December 2026, averaged 0% while the S&P made 11%: nearly all of
+them were slow movers (rebound power under 1.3).
+
+The rule under test: a company that passes the quality tests
 and is worth $20bn or more drops hard against SPY within three sessions and
 stands at least 35% below its 52-week high. Bought at the next close, sold at
 the old high or after a year, 0.2% costs.
@@ -39,14 +44,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from trading.agents.conviction import (
-    DEEP,
-    MIN_TESTS,
-    ON_SALE,
-    QUALITY_PASS,
-    SUDDEN_1D,
-    SUDDEN_3D,
-)
+from trading.agents.conviction import MIN_TESTS, QUALITY_PASS, SUDDEN_1D, SUDDEN_3D
 
 ROOT = Path(__file__).resolve().parents[1]
 ACCOUNTS = "output/quality_short/fundamentals_pit.parquet"
@@ -55,6 +53,19 @@ MEMBERS = (
     "https://raw.githubusercontent.com/fja05680/sp500/master/S%26P%20500%20Ticker%20Intervals.csv"
 )
 YEAR, GAP, COST = 252, 63, 0.002
+ON_SALE, DEEP = -0.25, -0.35  #: the depths this first rule worked with
+#: Share counts for companies whose filings give none, or only one class of them.
+#: Today's number for every year: close enough to tell $20bn or $500bn apart.
+#: Until they were added, Google and Meta were missing from every table.
+SHARES = {
+    "META": 2.55e9, "GOOG": 12.5e9, "GOOGL": 12.5e9, "V": 2.0e9, "MA": 0.95e9, "BRK-B": 2.2e9,
+    "DELL": 0.70e9, "PLTR": 2.2e9, "APP": 0.34e9, "ABNB": 0.63e9, "EL": 0.36e9, "LEN": 0.28e9,
+    "DASH": 0.41e9, "SHOP": 1.29e9, "COIN": 0.24e9, "HOOD": 0.88e9, "TTD": 0.49e9, "STZ": 0.185e9,
+    "EXPE": 0.135e9, "XYZ": 0.62e9, "MKC": 0.268e9, "RL": 0.062e9, "BF-B": 0.47e9, "HRL": 0.55e9,
+    "TSN": 0.355e9, "UHS": 0.064e9, "DDOG": 0.34e9, "SPG": 0.33e9, "CME": 0.36e9, "FOXA": 0.45e9,
+    "CRWD": 0.245e9, "BLK": 0.155e9, "GEHC": 0.455e9, "GEV": 0.273e9, "VEEV": 0.16e9,
+    "SNDK": 0.147e9, "IBKR": 1.7e9,
+}  # fmt: skip
 #: Tickers that changed name while the company stayed in the index.
 RENAMED = {
     "FB": "META", "NLOK": "GEN", "SYMC": "GEN", "ANTM": "ELV", "FISV": "FI", "UTX": "RTX",
@@ -111,7 +122,7 @@ def split_adjusted_shares(shares: pd.DataFrame) -> pd.DataFrame:
 
 
 def quality(filed: pd.DataFrame, close: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(share of the seven tests passed, worth $20bn+), known one session later.
+    """(share of the seven tests passed, market value), known one session later.
 
     Same tests as ``conviction.quality_tests`` except debt, which the filings
     give as liabilities over assets (at most 65%) and Yahoo as debt to equity.
@@ -126,6 +137,9 @@ def quality(filed: pd.DataFrame, close: pd.DataFrame) -> tuple[pd.DataFrame, pd.
     equity, income = table("equity"), table("net_income")
     free_cash = table("cfo") - table("capex").abs().fillna(0)
     shares = split_adjusted_shares(table("shares").replace(0, np.nan).ffill())
+    for symbol, count in SHARES.items():
+        if symbol in shares:
+            shares[symbol] = count
     price = close.reindex(shares.index, method="ffill")[shares.columns]
     worth = (shares * price).where(lambda x: (x > 5e8) & (x < 8e12))
     tests = [
@@ -153,7 +167,24 @@ def quality(filed: pd.DataFrame, close: pd.DataFrame) -> tuple[pd.DataFrame, pd.
     def daily(frame: pd.DataFrame) -> pd.DataFrame:
         return frame.reindex(days.union(frame.index)).ffill().reindex(days).shift(1)
 
-    return daily(share), daily(worth) >= 2e10
+    return daily(share), daily(worth)
+
+
+def over_time(filed: pd.DataFrame, price: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """(sales against a year earlier, lowest of the last four yearly profit margins)."""
+    filed, days = filed[filed["sym"].isin(price.columns)], price.index
+    sales, income = (
+        filed.pivot(index="date", columns="sym", values=c).sort_index()
+        for c in ("revenue", "net_income")
+    )
+    margin = income / sales.where(sales > 0)  # twelve months each, one row a month
+    worst = pd.concat([margin.shift(12 * k) for k in range(4)]).groupby(level=0).min()
+
+    def daily(frame: pd.DataFrame) -> np.ndarray:
+        frame = frame.reindex(columns=price.columns)
+        return frame.reindex(days.union(frame.index)).ffill().reindex(days).shift(1).to_numpy()
+
+    return daily(sales / sales.shift(12) - 1), daily(worst)
 
 
 class Study:
@@ -161,7 +192,7 @@ class Study:
 
     def __init__(self, root: Path, members: str) -> None:
         close, adjusted = load_prices(root)
-        share, large = quality(pd.read_parquet(root / ACCOUNTS), close)
+        share, worth = quality(pd.read_parquet(root / ACCOUNTS), close)
         self.names = pd.Index([c for c in adjusted.columns if c in share.columns])
         price = adjusted[self.names].ffill(limit=5)
         spy = adjusted["SPY"].ffill()
@@ -170,7 +201,10 @@ class Study:
         self.high = price.rolling(YEAR, min_periods=200).max().to_numpy()
         self.noise = price.pct_change(fill_method=None).abs().rolling(14).mean().to_numpy()
         member = membership(members, self.days, self.names)
-        share, self.large = share[self.names], large.reindex(columns=self.names, fill_value=False)
+        share, self.worth = share[self.names], worth.reindex(columns=self.names)
+        self.large = self.worth >= 2e10
+        filed = pd.read_parquet(root / ACCOUNTS)
+        self.sales_growth, self.worst_margin = over_time(filed, price)
         day = price.pct_change(fill_method=None).sub(spy.pct_change(fill_method=None), axis=0)
         three = (price / price.shift(3) - 1).sub(spy / spy.shift(3) - 1, axis=0)
         self.best = (share >= QUALITY_PASS) & member

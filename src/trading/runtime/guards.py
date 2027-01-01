@@ -64,20 +64,49 @@ def enabled() -> bool:
     return os.getenv("GUARDS_ENABLED", "false").lower() in ("true", "1", "yes")
 
 
-def alert_only_names(state_dir: Path) -> set[str]:
-    """Conviction holdings that get a warning at their stop instead of a sale.
+def holds_through() -> bool:
+    """The owner holds what the desk bought on conviction until it has rebounded.
 
-    Empty unless the owner sets ``GUARD_CONVICTION=alert``. Changing what
-    protects a live position is his decision. The case for it: in the study
-    behind agents/conviction.py the same purchases made money 80% of the time
-    when held to the old high or for a year, and 57% with this trailing stop.
-    The case against: without 2020 the worst tenth lost 30% instead of 11%.
+    ``GUARD_CONVICTION=alert``, his decision and never the default. Then neither
+    the trailing stop here nor a position limit in the cycle sells such a name.
     """
-    if os.getenv("GUARD_CONVICTION", "sell").strip().lower() != "alert":
-        return set()
+    return os.getenv("GUARD_CONVICTION", "sell").strip().lower() == "alert"
+
+
+def alert_only_names(state_dir: Path) -> set[str]:
+    """Holdings that get a warning at their stop instead of a sale.
+
+    The desk's companies, once the owner sets ``GUARD_CONVICTION=alert``.
+    Changing what protects a live position is his decision. The case for it:
+    in ``scripts/market_plan_study.py`` the same plan made 27% a year without
+    this stop and 20% with it, because such stocks fall another 17% on the way
+    to a good result. The case against: one in ten then lost 22% or more in a
+    year, where the stop ends most losses at 8% to 20%.
+
+    And the fund for waiting money, always. It is sold when the risk alarm
+    starts (agents/market_plan.py). A stop in between would sell it in a normal
+    market, and the next cycle would buy it straight back.
+    """
+    from trading.agents.market_plan import fund_symbol
+
+    fund = fund_symbol()
+    names = {fund} if fund else set()
+    if not holds_through():
+        return names
     from trading.agents.conviction import load_book
 
-    return set(load_book(state_dir))
+    return names | set(load_book(state_dir))
+
+
+def _why_kept(symbol: str) -> str:
+    from trading.agents.market_plan import fund_symbol
+
+    if symbol == fund_symbol():
+        return "because the fund is sold when the risk alarm starts, not at a stop. See `/risk`."
+    return (
+        "because you hold it until it has rebounded. "
+        f"`/check {symbol}` asks whether the business is still intact."
+    )
 
 
 def _vol_pct(data_dir: Path, symbol: str, lookback: int = 14) -> float | None:
@@ -333,8 +362,7 @@ def check_guards(
                 warned[sym] = now.isoformat()
                 alerts.append(
                     f"📉 {sym} reached its trailing stop: {px:.2f} ≤ {stop_level:.2f}. Kept, "
-                    "because you hold it on conviction. "
-                    f"`/check {sym}` asks whether the business is still intact."
+                    + _why_kept(sym)
                 )
         elif px <= stop_level:
             exit_orders.append(

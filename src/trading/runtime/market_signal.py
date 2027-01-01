@@ -60,6 +60,9 @@ STRESS_VIX = 25.0
 PANIC_VIX = 40.0
 PANIC_GAP = 126  #: sessions without a panic before the next one counts
 CLEAR_MARGIN = 1.01
+YEAR = 252
+#: The S&P this far below its one-year high is a beaten-down market.
+BEATEN = -0.20
 MIN_BARS = TREND_DAYS + TREND_LOOKBACK + 5
 
 FetchFn = Callable[[], pd.DataFrame]
@@ -89,6 +92,14 @@ def signal_path(prices: pd.DataFrame) -> pd.DataFrame:
     for start, end in zip(starts, ends, strict=True):
         state = (not end) if state else bool(start)
         risk.append(state)
+    high_year = sp.rolling(YEAR, min_periods=TREND_DAYS).max()
+    off_high = sp / high_year - 1
+    # What the desk does depends on this (agents/market_plan.py). Above the
+    # average again is a recovery, however far the old high still is.
+    phase = [
+        "panic" if fall <= BEATEN and not up else "nervous" if on else "calm"
+        for on, fall, up in zip(risk, off_high, ends, strict=True)
+    ]
     high = vix >= PANIC_VIX
     panic = high & ~high.shift(1, fill_value=False).rolling(PANIC_GAP, min_periods=1).max().astype(
         bool
@@ -101,6 +112,9 @@ def signal_path(prices: pd.DataFrame) -> pd.DataFrame:
             "realised": realised,
             "risk": risk,
             "panic": panic,
+            "high": high_year,
+            "off_high": off_high,
+            "phase": phase,
         }
     )
 
@@ -123,6 +137,9 @@ def describe(path: pd.DataFrame) -> dict[str, Any]:
         "vix": round(float(last["vix"]), 1),
         "realised": round(float(last["realised"]), 1),
         "panic_today": bool(last["panic"]),
+        "phase": str(last["phase"]),
+        "high": round(float(last["high"]), 1),
+        "off_high": round(float(last["off_high"]), 4),
     }
 
 
@@ -167,6 +184,14 @@ def run(
         current["panic_alerted"] = current["as_of"]
     elif before and before.get("panic_alerted"):
         current["panic_alerted"] = before["panic_alerted"]
+    # Once per sell-off: the S&P can cross the line ten times on its way.
+    told = (before or {}).get("beaten_told")
+    if current["phase"] == "panic" and not told:
+        # One message when both come at once: this one carries the plan.
+        alerts = [a for a in alerts if a != "risk"] + ["beaten"]
+        told = current["as_of"]
+    if told and current["phase"] != "calm":
+        current["beaten_told"] = told
     current["checked_at"] = now.isoformat()
     _save(state_dir, current)
     logger.bind(component="market_signal").info(
@@ -188,11 +213,23 @@ def _levels(s: dict[str, Any]) -> str:
     )
 
 
-_RUN = "_`/cycle` runs the desk. Nothing has traded._"
+_RUN = "_`/cycle` proposes it. Nothing has traded._"
+
+
+def _day(s: dict[str, Any]) -> datetime:
+    return datetime.fromisoformat(s["as_of"]).replace(tzinfo=timezone.utc)
+
+
+def _plan_line(s: dict[str, Any]) -> str:
+    from trading.agents.market_plan import fund_name, plan_for
+
+    return f"*The plan now:* {plan_for(s, _day(s)).do.format(fund=fund_name())}"
 
 
 def format_alert(kind: str, s: dict[str, Any]) -> str:
     """One Telegram message. States the odds, and what the alert is not."""
+    from trading.agents.market_plan import plan_for
+
     if kind == "risk":
         return "\n".join(
             [
@@ -201,9 +238,9 @@ def format_alert(kind: str, s: dict[str, Any]) -> str:
                 "",
                 "Since 1990 this started 27 times. In 41% of them the S&P fell another 10% or "
                 "more within three months. On an ordinary day that chance is 14%.",
-                "It is not a sell signal for your best companies. Great companies bought after a "
-                "sudden drop did best in exactly these markets. It is a reason to keep cash for "
+                "It is not a sell signal for your best companies. It is a reason to keep cash for "
                 "another leg down.",
+                _plan_line(s),
                 f"The alarm ends when the S&P closes above {s['clear_above']:,.0f}.",
                 _RUN,
             ]
@@ -216,7 +253,20 @@ def format_alert(kind: str, s: dict[str, Any]) -> str:
                 "",
                 "Six months after earlier all-clears the S&P was up 81% of the time, +8.1% on "
                 "average. The usual is 74% and +4.9%. A modest edge, not a promise.",
-                "`/board` shows which great companies are still cheap.",
+                _plan_line(s),
+                _RUN,
+            ]
+        )
+    if kind == "beaten":
+        return "\n".join(
+            [
+                f"🔥 *Beaten down* · the S&P is {-s['off_high']:.0%} below its high",
+                _levels(s),
+                "",
+                _plan_line(s),
+                plan_for(s, _day(s)).why,
+                "The market can still fall further first, so nothing says it has to be today.",
+                "`/board` shows them.",
                 _RUN,
             ]
         )
@@ -227,7 +277,8 @@ def format_alert(kind: str, s: dict[str, Any]) -> str:
             "",
             "Nine times since 1990. A year later the S&P was 18.6% higher on average (usual: "
             "10.2%), but it fell another 9% first. Nine cases is a small number.",
-            "Buying in steps fits this better than all at once. `/board` shows what is cheap.",
+            _plan_line(s),
+            "`/board` shows what is ready.",
             _RUN,
         ]
     )

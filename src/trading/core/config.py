@@ -175,8 +175,8 @@ class Settings(BaseSettings):
     # compute, but every weight is zero so it can never reach an order.
     strategy_sleeve_pct: float = Field(default=1.0, alias="STRATEGY_SLEEVE_PCT", ge=0.0, le=1.0)
     # How the desk picks stocks (agents/conviction.py).
-    #   conviction  best-in-class companies at a genuinely low price, watchlist
-    #               first, held for about a year; every new name needs a passed
+    #   conviction  strong companies after a hard fall, picked by rebound power,
+    #               watchlist first, held until they rebound; a new name needs a passed
     #               company check. The regime ETF sleeve is off in this style.
     #   classic     the momentum ladder + idea board + 8-voice committee.
     # Operator's call, 2027-01-01. Either way nothing trades without approval.
@@ -185,6 +185,13 @@ class Settings(BaseSettings):
     # calls each; results are reused for 14 days). 0 switches the check off,
     # which also means no new name can be bought in conviction style.
     company_check_max: int = Field(default=10, alias="COMPANY_CHECK_MAX", ge=0, le=25)
+    # Where waiting money goes in a normal market (agents/market_plan.py), e.g. QQQ.
+    # Empty = it stays in cash.
+    idle_fund: str = Field(default="", alias="IDLE_FUND")
+    # How big that one fund may get, as a fraction of equity. A fund of 100
+    # companies is not one stock, so MAX_POSITION_PCT is the wrong limit for it.
+    # 0 = no exception: until the owner sets this the fund is capped like a stock.
+    max_fund_pct: float = Field(default=0.0, alias="MAX_FUND_PCT", ge=0.0, le=1.0)
     # Comma-separated committee voices to run, overriding the style's roster
     # (agents/committee.py). Empty = the roster for DESK_STYLE.
     agents_active: str = Field(default="", alias="AGENTS_ACTIVE")

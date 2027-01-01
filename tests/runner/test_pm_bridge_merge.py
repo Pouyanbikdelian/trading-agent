@@ -50,6 +50,8 @@ class _Cycle:
 
     _PM_TARGET_KEYS_METADATA = _Real._PM_TARGET_KEYS_METADATA
     _PM_BRIDGE_REFUSAL_REASON_METADATA = _Real._PM_BRIDGE_REFUSAL_REASON_METADATA
+    _PM_KEPT_METADATA = _Real._PM_KEPT_METADATA
+    _PM_PROTECTED_METADATA = _Real._PM_PROTECTED_METADATA
 
     _merge_pm_signal = _Real._merge_pm_signal
     _announce_no_orders = _Real._announce_no_orders
@@ -388,6 +390,27 @@ class TestThePMCanExitWhatItBought:
         )
 
         assert out.target_weights["etf:GLD"] == 0.0
+
+    def test_a_book_that_goes_to_cash_sells_the_fund(self, cycle, monkeypatch) -> None:
+        """Risk alarm on and nothing worth buying: the target is empty on purpose."""
+        patch_strategy_sleeve(monkeypatch, 0.0)
+        result = make_result({}, sleeve=0.75)
+        patch_bridge(monkeypatch, result.__class__(**{**result.__dict__, "exiting": {"etf:QQQ"}}))
+        held = {"etf:QQQ": object()}
+        out = cycle._merge_pm_signal(strategy_signal(), instruments_by_key=held, ts=NOW)
+        assert out.target_weights == {"etf:QQQ": 0.0}
+
+    def test_staying_in_cash_is_said_in_words(self, cycle, monkeypatch) -> None:
+        import types
+
+        patch_strategy_sleeve(monkeypatch, 0.0)
+        patch_bridge(monkeypatch, make_result({}, sleeve=0.75))
+        out = cycle._merge_pm_signal(strategy_signal(), instruments_by_key={}, ts=NOW)
+        cycle._announce_no_orders(out, types.SimpleNamespace(positions={}))
+        assert "Its money stays in cash" in cycle.alerts.info_msgs[-1]
+        cycle._announce_no_orders(out, types.SimpleNamespace(positions={"equity:GEN": 1}))
+        assert "It keeps `GEN`" in cycle.alerts.info_msgs[-1]
+        assert "warm-up" not in cycle.alerts.info_msgs[-1]
 
     def test_shares_the_owner_bought_himself_are_not_an_exit(self, cycle, monkeypatch) -> None:
         """The desk once held NVDA and sold it. The NVDA there now is his."""
@@ -874,3 +897,73 @@ def test_pm_refusal_is_bundled_into_active_cycle_card(cycle, monkeypatch):
     assert not cycle.alerts.error_msgs
     assert len(cycle._card_notes) == 1
     assert "PM reasoning requires review" in cycle._card_notes[0]
+
+
+class TestPositionsThePMDoesNotTouch:
+    """A kept position gets the size the account holds, so it gets no order."""
+
+    def _merge(self, cycle, monkeypatch, weights, *, held, price=100.0, cap=0.0, **settings):
+        import types
+
+        from trading.core.types import AccountSnapshot, AssetClass, Instrument, Position
+
+        monkeypatch.setattr(
+            "trading.core.config.settings",
+            types.SimpleNamespace(
+                state_dir="/nonexistent",
+                strategy_sleeve_pct=0.0,
+                pm_sleeve_capital_usd=cap,
+                idle_fund="QQQ",
+            ),
+        )
+        monkeypatch.setattr(cycle, "_pm_mode_scale", lambda: settings.get("mode", (None, "")))
+        result = make_result(weights, sleeve=0.75)
+        kept = set(settings.get("kept", ["equity:GEN"]))
+        patch_bridge(monkeypatch, result.__class__(**{**result.__dict__, "kept": kept}))
+        gen = Instrument(symbol="GEN", asset_class=AssetClass.EQUITY)
+        positions = {gen.key: Position(instrument=gen, quantity=held, avg_price=90.0)}
+        account = AccountSnapshot(
+            ts=NOW, cash=0.0, equity=100_000.0, positions=positions if held else {}
+        )
+        out = cycle._merge_pm_signal(
+            strategy_signal(),
+            instruments_by_key={},
+            ts=NOW,
+            equity=100_000.0,
+            account=account,
+            last_prices={"equity:GEN": price},
+        )
+        return out
+
+    def test_it_takes_the_size_from_the_account(self, cycle, monkeypatch) -> None:
+        out = self._merge(cycle, monkeypatch, {"equity:GEN": 0.08, "equity:NEW": 0.05}, held=61)
+        assert out.target_weights == {"equity:GEN": pytest.approx(0.061), "equity:NEW": 0.05}
+
+    def test_what_a_guard_sold_meanwhile_is_not_bought_back(self, cycle, monkeypatch) -> None:
+        out = self._merge(cycle, monkeypatch, {"equity:GEN": 0.08}, held=0)
+        assert out.target_weights == {}
+
+    def test_the_operators_mode_still_shrinks_it(self, cycle, monkeypatch) -> None:
+        targets = {"equity:GEN": 0.08}
+        out = self._merge(cycle, monkeypatch, targets, held=61, mode=(0.5, "defense"))
+        assert out.target_weights == {"equity:GEN": pytest.approx(0.04)}
+
+    def test_limits_may_not_sell_it_only_if_the_owner_said_so(self, cycle, monkeypatch) -> None:
+        targets = {"equity:GEN": 0.08}
+        monkeypatch.delenv("GUARD_CONVICTION", raising=False)
+        out = self._merge(cycle, monkeypatch, targets, held=61)
+        assert out.metadata[cycle._PM_KEPT_METADATA] == '["equity:GEN"]'
+        assert out.metadata[cycle._PM_PROTECTED_METADATA] == "[]"
+        monkeypatch.setenv("GUARD_CONVICTION", "alert")
+        out = self._merge(cycle, monkeypatch, targets, held=61)
+        assert out.metadata[cycle._PM_PROTECTED_METADATA] == '["equity:GEN"]'
+
+    def test_the_dollar_cap_comes_out_of_the_fund_first(self, cycle, monkeypatch) -> None:
+        targets = {"equity:GEN": 0.08, "equity:NEW": 0.075, "etf:QQQ": 0.60}
+        out = self._merge(cycle, monkeypatch, targets, held=80, cap=50_000.0)
+        assert out.target_weights == {
+            "equity:GEN": pytest.approx(0.08),
+            "equity:NEW": pytest.approx(0.075),
+            "etf:QQQ": pytest.approx(0.345),
+        }
+        assert any("the fund gets less" in m for m in cycle.alerts.info_msgs)

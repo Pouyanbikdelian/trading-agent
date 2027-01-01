@@ -189,6 +189,50 @@ def _scaled_strategy_targets(
     return {key: weight * strategy_sleeve_pct for key, weight in target_weights.items()}
 
 
+def _held_weight(
+    quantity: float,
+    price: float,
+    currency: str,
+    account: Any,
+    fx_rates: dict[str, float] | None,
+) -> float:
+    """What a position is worth as a share of equity.
+
+    Mirrors the risk manager's documented fallback for a missing exchange rate,
+    so a position that should stay as it is comes back at the same size.
+    """
+    base = getattr(account, "base_currency", None) or "USD"
+    rate = 1.0 if currency == base else float((fx_rates or {}).get(currency, 0.0) or 0.0)
+    return quantity * price * (rate if rate > 0 else 1.0) / float(account.equity)
+
+
+def _leave_alone(
+    targets: dict[str, float],
+    kept: set[str],
+    account: Any,
+    last_prices: dict[str, float],
+    fx_rates: dict[str, float] | None,
+) -> tuple[dict[str, float], frozenset[str]]:
+    """Give positions the PM does not touch the size the account holds.
+
+    The PM's own number for them comes from the last snapshot and last close, and
+    a target that is a hair off becomes an order for one share. A name that is
+    gone by now, sold by a guard for instance, loses its target, or the cycle
+    would buy it straight back.
+    """
+    held = {p.instrument.symbol.upper(): p for p in account.positions.values()}
+    out = dict(targets)
+    for key in kept & set(targets):
+        position = held.get(key.rsplit(":", 1)[-1].upper())
+        price = float(last_prices.get(key, 0.0) or 0.0)
+        if position is None or position.quantity <= 0:
+            del out[key]
+        elif price > 0:
+            currency = position.instrument.currency or account.base_currency
+            out[key] = _held_weight(float(position.quantity), price, currency, account, fx_rates)
+    return out, frozenset(kept & set(out))
+
+
 def _regime_sleeve_pct() -> float:
     """The regime ETF sleeve's share, zero on a conviction desk.
 
@@ -232,6 +276,11 @@ class Cycle:
     #: Carries a bridge refusal through planning, so a zero-sleeve mechanical
     #: book cannot misleadingly report that it is merely warming up.
     _PM_BRIDGE_REFUSAL_REASON_METADATA: ClassVar[str] = "_pm_bridge_refusal_reason"
+
+    #: Positions the PM leaves as they are, and those of them that no limit may
+    #: sell because the owner holds them through a fall (``guards.holds_through``).
+    _PM_KEPT_METADATA: ClassVar[str] = "_pm_kept"
+    _PM_PROTECTED_METADATA: ClassVar[str] = "_pm_protected"
 
     def __init__(
         self,
@@ -956,7 +1005,16 @@ class Cycle:
             equity=float(getattr(account, "equity", 0.0) or 0.0),
             base_currency=getattr(account, "base_currency", None) or "USD",
             fx_rates=fx_rates,
+            account=account,
+            last_prices=last_prices,
         )
+        kept = {
+            name: frozenset(json.loads((signal.metadata or {}).get(key) or "[]"))
+            for name, key in (
+                ("keep", self._PM_KEPT_METADATA),
+                ("protect", self._PM_PROTECTED_METADATA),
+            )
+        }
         # 7d. Regime-switch ETF sleeve (REGIME_SLEEVE_PCT). Same position as the
         # PM: after the shadow ladder, before the risk manager and approval.
         signal = self._merge_regime_sleeve(
@@ -1012,6 +1070,8 @@ class Cycle:
             sector_map=sector_map,
             fx_rates=fx_rates,
             pending_orders=pending_orders,
+            keep=kept["keep"],
+            protect=kept["protect"],
             **(
                 {"order_id_factory": _preview_order_id}
                 if review_only
@@ -1132,7 +1192,8 @@ class Cycle:
         # actually sees why nothing went through.
         strategy_has_view = bool(signal.target_weights)
         rejections = [d for d in decisions if d.action == "reject"]
-        if not orders and not strategy_has_view:
+        pm_decided = bool((signal.metadata or {}).get("pm_decided_at"))
+        if not orders and (not strategy_has_view or (pm_decided and not rejections)):
             self._announce_no_orders(signal, account)
         elif not orders and rejections:
             # Strategy did decide, but the risk manager refused. Most common:
@@ -1170,6 +1231,8 @@ class Cycle:
                 "relative weights are unchanged. `/fx` into the short "
                 "currency to get the full size._",
             )
+        if orders:
+            self._note_waiting_money(decisions, account)
 
         # An approval-enabled cycle publishes one self-contained decision
         # card below. Sending the raw order table first made operators read
@@ -1226,6 +1289,8 @@ class Cycle:
                     sector_map=sector_map,
                     fx_rates=fx_rates,
                     pending_orders=pending_orders,
+                    keep=kept["keep"],
+                    protect=kept["protect"],
                     **(
                         {"order_id_factory": self._order_id_factory}
                         if self._order_id_factory
@@ -1332,16 +1397,9 @@ class Cycle:
                     if price <= 0:
                         raise ValueError(f"no positive price to freeze {symbol}")
                     currency = instrument.currency or getattr(account, "base_currency", "USD")
-                    base_currency = getattr(account, "base_currency", "USD")
-                    fx_rate = (
-                        1.0 if currency == base_currency else float(fx_rates.get(currency, 0.0))
+                    revised_weights[key] = _held_weight(
+                        float(position.quantity), price, currency, account, fx_rates
                     )
-                    # Mirror RiskManager's documented missing-FX fallback.
-                    # A frozen foreign holding must use the same conversion
-                    # convention as every other target in the rebuilt plan.
-                    if fx_rate <= 0:
-                        fx_rate = 1.0
-                    revised_weights[key] = float(position.quantity) * price * fx_rate / equity
 
                 revised_signal = signal.model_copy(update={"target_weights": revised_weights})
                 return _risk_rebuild(revised_signal)
@@ -2479,6 +2537,17 @@ class Cycle:
                 f"{held_note}\n" + next_step + _take_cycle_notes(self)
             )
             return
+        if (getattr(signal, "metadata", None) or {}).get("pm_decided_at"):
+            # The PM did decide, and the answer was to change nothing. On a desk
+            # that buys and holds this is the usual outcome of a cycle.
+            names = ", ".join(h.split(":")[-1] for h in held)
+            self.alerts.info(
+                "📊 *Cycle plan: no orders*\n"
+                "The desk looked: nothing new passed, and nothing has to be sold. "
+                + (f"It keeps `{names}`." if held else "Its money stays in cash.")
+                + _take_cycle_notes(self)
+            )
+            return
         self.alerts.info(
             "📊 *Cycle plan: no orders*\n"
             "Strategy emitted no target weights this cycle — "
@@ -2494,6 +2563,30 @@ class Cycle:
             + _take_cycle_notes(self)
         )
 
+    def _note_waiting_money(self, decisions: list[RiskDecision], account: Any) -> None:
+        """Say on the card what the fund and the kept holdings did to this basket."""
+        from trading.risk.cash_fit import FUND_PREFIX
+        from trading.risk.manager import KEPT_PREFIX
+
+        for decision in decisions:
+            prefix, _, line = str(decision.reason).partition(": ")
+            if prefix == KEPT_PREFIX:
+                _cycle_note(
+                    self,
+                    f"📌 {line}. Kept, because you hold until the rebound. Sell some yourself if "
+                    "that is too much.",
+                )
+            elif prefix == FUND_PREFIX:
+                base = getattr(account, "base_currency", None) or "USD"
+                idle = float((getattr(account, "cash_by_currency", None) or {}).get(base, 0.0))
+                hint = ""
+                if base != "USD" and idle > 0.02 * float(account.equity):
+                    hint = (
+                        f" {base} {idle:,.0f} of your cash is not in dollars. `/fx "
+                        f"{int(idle * 0.98)} {base} to USD` changes that."
+                    )
+                _cycle_note(self, f"💵 *Waiting money:* {line}.{hint}")
+
     def _merge_pm_signal(
         self,
         signal: Any,
@@ -2503,6 +2596,8 @@ class Cycle:
         equity: float = 0.0,
         base_currency: str = "USD",
         fx_rates: dict[str, float] | None = None,
+        account: Any = None,
+        last_prices: dict[str, float] | None = None,
     ) -> Any:
         """Blend the Agent PM's decision into the strategy signal.
 
@@ -2607,28 +2702,45 @@ class Cycle:
         # until now nothing read. Applied BEFORE the mode scale so the two
         # compose: the cap bounds what the PM may ever direct, the mode
         # cuts it further when the operator has de-risked.
+        pm_targets = dict(result.signal.target_weights)
+        mode_scale, mode_name = self._pm_mode_scale()
+        fund_symbol = str(getattr(_s, "idle_fund", "") or "").strip().upper()
+        fund = next((k for k in pm_targets if k.rsplit(":", 1)[-1] == fund_symbol), None)
+        kept: frozenset[str] = frozenset()
+        protected: frozenset[str] = frozenset()
+        if result.kept and mode_scale is None and account is not None:
+            from trading.runtime.guards import holds_through
+
+            pm_targets, kept = _leave_alone(
+                pm_targets, result.kept, account, last_prices or {}, fx_rates
+            )
+            protected = kept - {fund} if holds_through() else protected
         cap_scale = self._pm_capital_scale(
-            result.signal.target_weights,
+            pm_targets,
             equity=equity,
             base_currency=base_currency,
             fx_rates=fx_rates or {},
         )
         if cap_scale < 1.0:
             from trading.core.config import settings as _cap_s
+            from trading.risk.limits import fit_total
 
+            before = pm_targets
+            pm_targets, cut = fit_total(
+                pm_targets, sum(pm_targets.values()) * cap_scale, fund=fund, keep=protected
+            )
+            kept = frozenset(k for k in kept if pm_targets[k] == before[k])
+            what = "the fund gets less" if cut == 1.0 else f"targets scaled by {cut:.2f}"
             logger.bind(component="cycle").warning(
-                f"PM capital cap binding: scaling the sleeve by {cap_scale:.3f} "
+                f"PM capital cap binding: {what} "
                 f"(cap {float(_cap_s.pm_sleeve_capital_usd):,.0f} USD)"
             )
             _cycle_note(
                 self,
-                f"💵 PM sleeve capped at {float(_cap_s.pm_sleeve_capital_usd):,.0f} USD "
-                f"— targets scaled by {cap_scale:.2f}",
+                f"💵 PM sleeve capped at {float(_cap_s.pm_sleeve_capital_usd):,.0f} USD — {what}",
             )
 
-        mode_scale, mode_name = self._pm_mode_scale()
-        for k, w in result.signal.target_weights.items():
-            w = w * cap_scale
+        for k, w in pm_targets.items():
             merged[k] = merged.get(k, 0.0) + (w if mode_scale is None else w * mode_scale)
         if mode_scale is not None:
             pm_gross = sum(result.signal.target_weights.values())
@@ -2695,6 +2807,8 @@ class Cycle:
                     self._PM_TARGET_KEYS_METADATA: json.dumps(
                         sorted(result.signal.target_weights), separators=(",", ":")
                     ),
+                    self._PM_KEPT_METADATA: json.dumps(sorted(kept)),
+                    self._PM_PROTECTED_METADATA: json.dumps(sorted(protected)),
                 },
             }
         )
@@ -2723,10 +2837,10 @@ class Cycle:
             return
         try:
             parsed_keys = json.loads(encoded_keys)
-            if (
-                not isinstance(parsed_keys, list)
-                or not parsed_keys
-                or any(not isinstance(key, str) or not key for key in parsed_keys)
+            # An empty list is a PM that went to cash, which the bridge only
+            # lets through when that was the decision.
+            if not isinstance(parsed_keys, list) or any(
+                not isinstance(key, str) or not key for key in parsed_keys
             ):
                 raise ValueError("invalid PM target-key metadata")
             keys = set(parsed_keys)
@@ -4095,7 +4209,7 @@ class Cycle:
         return ranked, snapshot
 
     def _conviction_board(self, prices: pd.DataFrame) -> dict[str, Any]:
-        """Best-in-class names at a low price, from this cycle's own prices.
+        """The companies the rules would buy now, from this cycle's own prices.
 
         SPY, the watchlist and owned names outside the universe are loaded
         beside the price frame, never into it: a name added to the frame would

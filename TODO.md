@@ -356,17 +356,24 @@ Items 1-2 are built; the rest are specced and independently abandonable.
 
 ## Phase 14 — Conviction desk on request (2027-01-01)
 
-Yan's call: best-in-class companies at a low price, held for about a year, his
-watchlist first, no scheduled cycles. Design, tests and failed ideas are in
-[docs/CONVICTION_DESK.md](docs/CONVICTION_DESK.md).
+Yan's call: eight stocks at most, his own included. Two or three solid winners, strong
+companies after a hard fall, and one of a kind with real, big demand, whatever the theme.
+See what kind of market it is first, no scheduled cycles. Design, tests and failed ideas are
+in [docs/CONVICTION_DESK.md](docs/CONVICTION_DESK.md).
 
 - [x] Conviction board, company check (analyst, skeptic, verdict in code), PM
       charter and sell rules, three-voice roster, `DESK_STYLE=classic` to go back
 - [x] Fair agent scorecard against SPY, recent calls and similar markets first
 - [x] On request only (`CYCLE_EVERY_WEEKS=0`) with free alerts: risk ahead, all
       clear, panic, a great company that fell, event odds, holdings news
-- [ ] Deployed and seen working on the VPS
-- [ ] Yan decides: trailing stops on conviction names warn instead of sell
+- [x] First version deployed on the VPS (commit 4a62c13)
+- [x] Second version: the market decides (normal, nervous, panic), three kinds of stock,
+      eight at most, waiting money in a fund, no reduced sizes, the agents can bring in a
+      company, `/rule` keeps score
+- [ ] Second version deployed and seen working
+- [ ] Yan decides: the fund (`IDLE_FUND`, `MAX_FUND_PCT`) and `GUARD_CONVICTION=alert`
+- [ ] Re-run `scripts/market_plan_study.py` once the price cache reaches past May 2026: what
+      became of the purchases of summer and autumn 2026?
 - [ ] Does the company check earn its two calls? `/edge 126`, first answer in
       July 2027
 - [ ] Re-run `scripts/conviction_study.py` with prices and filed accounts for all

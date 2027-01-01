@@ -64,6 +64,11 @@ class Fundamentals(BaseModel):
     return_on_assets: float | None = None
     trailing_pe: float | None = None
     forward_pe: float | None = None
+    worst_margin: float | None = None
+    """Lowest yearly profit margin of the last four fiscal years. Only fetched for
+    the largest companies: one good year does not make a solid winner."""
+    yearly_as_of: str | None = None
+    """ISO date those yearly accounts were last asked for, with or without an answer."""
     as_of: str | None = None
     """ISO date this row was fetched. Per row, because a top-up refreshes a
     handful of names and must not make the other 500 look new."""

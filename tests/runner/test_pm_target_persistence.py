@@ -94,3 +94,12 @@ def test_malformed_candidate_never_overwrites_previous_history(
     )
 
     assert load_previous_targets(tmp_path) == {"etf:GLD"}
+
+
+def test_a_book_that_went_to_cash_is_remembered_as_empty(cycle: Cycle, tmp_path: Path) -> None:
+    """Otherwise the fund it sold would be "sold" again in every later cycle."""
+    save_targets(tmp_path, {"etf:QQQ"})
+    cycle._persist_pm_targets_after_successful_submission(
+        _candidate_signal(), orders_submitted=1, submission_failed=False
+    )
+    assert load_previous_targets(tmp_path) == set()

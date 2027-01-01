@@ -54,9 +54,25 @@ from trading.core.types import (
     TimeInForce,
 )
 from trading.execution.ibkr import new_client_order_id
-from trading.risk.limits import HaltState, RiskLimits
+from trading.risk.limits import HaltState, RiskLimits, fit_total
 
 _EPS_QTY = 1e-9
+#: Marks a position above its limit that the owner wants held, for his card.
+KEPT_PREFIX = "kept"
+
+
+def _whole_shares(quantity: float) -> float:
+    """Truncate towards zero, so a position never ends above its target.
+
+    The hair of tolerance is for a target worked out from the shares held: 41
+    shares came back as 40.9999999999 and the basket sold one.
+    """
+    return float(int(quantity + (1e-6 if quantity > 0 else -1e-6)))
+
+
+def _starting_cash(account: AccountSnapshot) -> dict[str, float]:
+    """Cash per currency, or all of it in the base currency when not broken down."""
+    return dict(account.cash_by_currency) or {account.base_currency: account.cash}
 
 
 def _baseline_is_newer(disk: HaltState, memory: HaltState) -> bool:
@@ -766,6 +782,8 @@ class RiskManager:
         order_id_factory: Callable[[], str] = new_client_order_id,
         fx_rates: dict[str, float] | None = None,
         pending_orders: list[Order] | None = None,
+        keep: frozenset[str] = frozenset(),
+        protect: frozenset[str] = frozenset(),
     ) -> tuple[list[Order], list[RiskDecision]]:
         """Convert a target signal into executable orders through the hard gate.
 
@@ -784,6 +802,8 @@ class RiskManager:
             order_id_factory=order_id_factory,
             fx_rates=fx_rates,
             pending_orders=pending_orders,
+            keep=keep,
+            protect=protect,
         )
 
     def preview_signal_to_orders(
@@ -797,6 +817,8 @@ class RiskManager:
         order_id_factory: Callable[[], str] = new_client_order_id,
         fx_rates: dict[str, float] | None = None,
         pending_orders: list[Order] | None = None,
+        keep: frozenset[str] = frozenset(),
+        protect: frozenset[str] = frozenset(),
     ) -> tuple[list[Order], list[RiskDecision]]:
         """Build a non-executable, risk-sized review plan while halted.
 
@@ -816,6 +838,8 @@ class RiskManager:
             order_id_factory=order_id_factory,
             fx_rates=fx_rates,
             pending_orders=pending_orders,
+            keep=keep,
+            protect=protect,
         )
 
     def _plan_signal_to_orders(
@@ -829,6 +853,8 @@ class RiskManager:
         order_id_factory: Callable[[], str] = new_client_order_id,
         fx_rates: dict[str, float] | None = None,
         pending_orders: list[Order] | None = None,
+        keep: frozenset[str] = frozenset(),
+        protect: frozenset[str] = frozenset(),
     ) -> tuple[list[Order], list[RiskDecision]]:
         """Convert a Signal's target weights into Orders, applying limits.
 
@@ -851,6 +877,12 @@ class RiskManager:
         once they fill. Without this, after-hours batches stack blindly:
         2026-07-15, guard closes + two queued cycles all filled at the
         open and the paper book went short two names.
+
+        ``keep`` — positions that stay as they are. They count towards
+        every limit at the size the signal gives them, and get an order
+        only when a limit cuts that size. ``protect`` names those of them
+        the owner wants held through any swing (``GUARD_CONVICTION=alert``):
+        the limits then stop purchases next to them and never sell them.
         """
         decisions: list[RiskDecision] = []
         if account.equity <= 0:
@@ -909,10 +941,23 @@ class RiskManager:
                     weights[key] = 0.0
 
         # --- 1. Per-position cap (scale individual weights down if needed).
+        fund = next((k for k in weights if self.limits.is_fund(k)), None)
+        protect = (protect & keep) - {fund}
         for key in list(weights):
             w = weights[key]
-            if abs(w) > self.limits.max_position_pct:
-                scale = self.limits.max_position_pct / abs(w)
+            cap = self.limits.cap_for(key)
+            if key in protect:
+                if w > cap:
+                    decisions.append(
+                        RiskDecision(
+                            action="allow",
+                            reason=f"{KEPT_PREFIX}: {key.rsplit(':', 1)[-1]} has grown to {w:.0%} of "
+                            f"the account, above the {cap:.0%} limit for one position",
+                        )
+                    )
+                continue
+            if abs(w) > cap:
+                scale = cap / abs(w)
                 weights[key] = w * scale
                 decisions.append(
                     RiskDecision(
@@ -926,6 +971,8 @@ class RiskManager:
         if sector_map is not None:
             grouped: dict[str, list[str]] = {}
             for key in weights:
+                if key == fund:
+                    continue  # a broad index fund is not a sector bet
                 # Missing classification is shared uncertainty, not a free
                 # pass around the concentration limit.
                 sec = sector_map.get(key) or "Unknown"
@@ -933,9 +980,10 @@ class RiskManager:
             for sec, keys in grouped.items():
                 exposure = sum(abs(weights[k]) for k in keys)
                 if exposure > self.limits.max_sector_exposure:
-                    scale = self.limits.max_sector_exposure / exposure
-                    for k in keys:
-                        weights[k] *= scale
+                    sector, scale = fit_total(
+                        {k: weights[k] for k in keys}, self.limits.max_sector_exposure, keep=protect
+                    )
+                    weights.update(sector)
                     decisions.append(
                         RiskDecision(
                             action="scale",
@@ -946,16 +994,27 @@ class RiskManager:
 
         # --- 3. Gross exposure cap.
         gross = sum(abs(w) for w in weights.values())
+        fund_cut: RiskDecision | None = None
         if gross > self.limits.max_gross_exposure:
-            scale = self.limits.max_gross_exposure / gross
-            weights = {k: w * scale for k, w in weights.items()}
-            decisions.append(
-                RiskDecision(
-                    action="scale",
-                    reason="gross exposure cap",
-                    scale_factor=scale,
-                )
+            before = weights.get(fund, 0.0) if fund else 0.0
+            weights, scale = fit_total(
+                weights, self.limits.max_gross_exposure, fund=fund, keep=protect
             )
+            if fund and weights[fund] < before:
+                fund_cut = RiskDecision(
+                    action="scale",
+                    reason="gross exposure cap: the fund gives way first",
+                    scale_factor=weights[fund] / before,
+                )
+                decisions.append(fund_cut)
+            if scale < 1.0:
+                decisions.append(
+                    RiskDecision(
+                        action="scale",
+                        reason="gross exposure cap",
+                        scale_factor=scale,
+                    )
+                )
 
         # --- 4. Net exposure cap.
         net = sum(weights.values())
@@ -980,9 +1039,11 @@ class RiskManager:
         # basket means the book must actually come down, so sells are then
         # exempt; see the limit's docstring.
         band_value = self.limits.min_rebalance_pct * account.equity if account.equity > 0 else 0.0
-        caps_scaled = any(d.action == "scale" for d in decisions)
+        caps_scaled = any(d.action == "scale" for d in decisions if d is not fund_cut)
         band_held: list[str] = []
         for key, target_w in weights.items():
+            if key in keep and target_w >= signal.target_weights[key]:
+                continue
             if key not in instruments:
                 decisions.append(
                     RiskDecision(action="reject", reason=f"no instrument metadata for {key}")
@@ -1018,8 +1079,7 @@ class RiskManager:
             target_value = target_w * account.equity
             target_qty = target_value / price_base
             if whole_shares_only:
-                # int() truncates toward zero — fine for both long and short legs.
-                target_qty = float(int(target_qty))
+                target_qty = _whole_shares(target_qty)
             # Position lookup through the same normalization as pending
             # orders (etf:X ≡ equity:X — IBKR reports ETFs as STK).
             nkey = _norm(key)
@@ -1056,9 +1116,10 @@ class RiskManager:
                 continue
             if band_value > 0.0 and target_qty != 0.0 and current_qty != 0.0:
                 over_cap = (
-                    abs(current_qty) * price_base > self.limits.max_position_pct * account.equity
+                    abs(current_qty) * price_base > self.limits.cap_for(ins.key) * account.equity
                 )
-                must_reduce = delta < 0 and (caps_scaled or over_cap)
+                cut = caps_scaled or over_cap or (fund_cut is not None and key == fund)
+                must_reduce = delta < 0 and cut
                 if abs(delta) * price_base < band_value and not must_reduce:
                     band_held.append(ins.symbol)
                     continue
@@ -1088,6 +1149,9 @@ class RiskManager:
                 )
             )
 
+        # Sales first: their proceeds pay for the purchases behind them.
+        orders.sort(key=lambda o: o.side == Side.BUY)
+
         # --- 6. No-margin enforcement (cash-account behavior).
         # If max_margin_borrowing_pct == 0.0, any order that would push a
         # currency cash balance below zero is unacceptable: IBKR would
@@ -1099,6 +1163,18 @@ class RiskManager:
             # Refusing it outright throws away the sells too, and a book
             # that is 20% too big for the wallet is not a bad book.
             if self.limits.fit_orders_to_cash:
+                if fund and fund in instruments:
+                    orders, line = self._companies_first(
+                        orders,
+                        account,
+                        last_prices,
+                        instruments[fund],
+                        pending=pending_sell.get(_norm(fund), 0.0),
+                        order_id_factory=order_id_factory,
+                        ts=signal.ts,
+                    )
+                    if line:
+                        decisions.append(RiskDecision(action="scale", reason=line))
                 fitted, fit_decisions = self._fit_to_cash(orders, account, last_prices)
                 if fitted:
                     orders = fitted
@@ -1120,6 +1196,44 @@ class RiskManager:
         )
         return orders, decisions
 
+    def _companies_first(
+        self,
+        orders: list[Order],
+        account: AccountSnapshot,
+        last_prices: dict[str, float],
+        fund: Instrument,
+        *,
+        pending: float,
+        order_id_factory: Callable[[], str],
+        ts: datetime,
+    ) -> tuple[list[Order], str | None]:
+        """The fund for waiting money pays for the companies, never the reverse."""
+        from trading.risk.cash_fit import companies_first
+
+        held = sum(
+            float(p.quantity)
+            for p in account.positions.values()
+            if p.instrument.symbol == fund.symbol
+        )
+        return companies_first(
+            orders,
+            fund=fund,
+            sellable=held + pending,
+            cash_by_currency=_starting_cash(account),
+            base_currency=account.base_currency,
+            last_prices=last_prices,
+            allowed_debit=self.limits.max_margin_borrowing_pct * max(account.equity, 0.0),
+            new_sell=lambda shares: Order(
+                client_order_id=order_id_factory(),
+                instrument=fund,
+                side=Side.SELL,
+                quantity=shares,
+                order_type=OrderType.MARKET,
+                tif=TimeInForce.DAY,
+                created_at=ts,
+            ),
+        )
+
     def _fit_to_cash(
         self,
         orders: list[Order],
@@ -1135,11 +1249,7 @@ class RiskManager:
         """
         from trading.risk.cash_fit import fit_orders_to_cash
 
-        starting = (
-            dict(account.cash_by_currency)
-            if account.cash_by_currency
-            else {account.base_currency: account.cash}
-        )
+        starting = _starting_cash(account)
         fit = fit_orders_to_cash(
             orders,
             cash_by_currency=starting,
@@ -1187,11 +1297,7 @@ class RiskManager:
 
         # If we have a per-currency cash breakdown, use it; otherwise
         # fall back to total cash (and assume it's all in base currency).
-        starting = (
-            dict(account.cash_by_currency)
-            if account.cash_by_currency
-            else {account.base_currency: account.cash}
-        )
+        starting = _starting_cash(account)
 
         allowed_debit = self.limits.max_margin_borrowing_pct * max(account.equity, 0.0)
         breaches: list[str] = []

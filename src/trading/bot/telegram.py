@@ -86,14 +86,15 @@ HELP_TEXT = (
     "/mandates — your standing instructions (type one to add it)\n"
     "/lessons · /lesson — what the desk has learned\n"
     "/memory — which agents beat the S&P · /edge — do picks beat the names passed on?\n"
+    "/rule — are the buying rules still working?\n"
     "/exceptions — off-ladder ideas waiting for your call\n"
     "/watchlist — the companies every agent looks at first\n\n"
-    "*Find a great company at a low price*\n"
-    "/board — what is cheap right now, your watchlist first\n"
+    "*Find a great company*\n"
+    "/board — what is ready to buy, and what your other stocks still need\n"
     "/check SYM — Claude checks one company: leader, partners, deals, why it's cheap\n\n"
     "*Market* (free)\n"
     "/news — what's new on your holdings · `/news now` scans\n"
-    "/risk — the risk alarm, betting odds on big events, and the levels to watch\n"
+    "/risk — which market this is, what the desk does in it, and odds on big events\n"
     "/events — macro & geopolitical headlines, 24h · `detail` expands · `now` scans\n"
     "/regime — regime and SPY/VIX readings\n"
     "/signal — the candidate ladder right now\n"
@@ -1004,11 +1005,30 @@ def _cmd_news(args: list[str]) -> str:
 
 
 def _cmd_risk() -> str:
-    """``/risk``: the tested market alarm and the event odds, from disk."""
+    """``/risk``: which market this is, what the desk does in it, and why."""
+    from trading.agents.conviction import load_board
+    from trading.agents.market_plan import format_plan
     from trading.runtime import event_odds, market_signal
 
-    market = market_signal.format_state(market_signal.load(settings.state_dir))
-    return "\n".join([*market, "", *event_odds.format_state(settings.state_dir)])
+    reading = market_signal.load(settings.state_dir)
+    lines = format_plan(reading)
+    board = load_board(settings.state_dir) or {}
+    stocks = [
+        f"{r['symbol']} {r['off_52w_high']:.0%}" + (" ready" if r.get("setup") else "")
+        for r in board.get("watchlist_status") or []
+    ]
+    if stocks:
+        lines += ["", f"*Your stocks, below their high:* {', '.join(stocks)}"]
+    lines += ["", *market_signal.format_state(reading)]
+    return "\n".join([*lines, "", *event_odds.format_state(settings.state_dir)])
+
+
+def _cmd_rule() -> str:
+    """``/rule``: what became of the companies the rule picked and skipped."""
+    from trading.memory.store import default_store
+    from trading.runtime.rule_record import format_report
+
+    return format_report(default_store())
 
 
 def _cmd_board() -> str:
@@ -4007,6 +4027,8 @@ async def _dispatch(text: str, *, replied_to: str | None = None) -> str | None:
         return _cmd_lessons(args)
     if cmd == "/edge":
         return _cmd_edge(args)
+    if cmd == "/rule":
+        return _cmd_rule()
     if cmd == "/exceptions":
         return _cmd_exceptions(args)
     if cmd == "/detail":

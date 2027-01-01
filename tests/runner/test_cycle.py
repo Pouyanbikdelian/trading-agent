@@ -571,15 +571,23 @@ def test_conviction_desk_gives_the_pm_a_board_and_leaves_the_ranking_alone(
     monkeypatch.setattr("trading.agents.conviction.watchlist_symbols", lambda s: ["WATCH"])
     monkeypatch.setattr(
         "trading.data.fundamentals_source.ensure_fundamentals",
-        lambda path, symbols: {s: Fundamentals(symbol=s, name=s) for s in symbols},
-    )
+        lambda path, symbols: {
+            s: Fundamentals(
+                symbol=s, name=s, gross_margin=0.7, profit_margin=0.3, fcf_margin=0.3, roe=0.4,
+                revenue_growth=0.2, debt_to_equity=0.2, market_cap=2e11,
+            )
+            for s in symbols
+        },
+    )  # fmt: skip
     for symbol in ("TEST_A", "TEST_B"):
         ins = Instrument(symbol=symbol, asset_class=AssetClass.EQUITY)
         frame = primed_cache.read(ins, "1D")
         frame.index = pd.date_range(end=today, periods=len(frame), freq="1D", name="ts")
         primed_cache.write(ins, "1D", frame)
     days = pd.date_range(end=today, periods=450, freq="1D", name="ts")
-    prices = {"WATCH": np.r_[np.full(440, 100.0), np.full(10, 60.0)], "SPY": np.full(450, 500.0)}
+    swing = 1 + np.where(np.arange(450) % 2 == 0, 0.01, 0.0)
+    fall = np.r_[np.full(440, 100.0), np.full(10, 60.0)]
+    prices = {"WATCH": fall * (2 * swing - 1), "SPY": 500 * swing}
 
     class _Source:
         name = "synthetic"
@@ -599,7 +607,7 @@ def test_conviction_desk_gives_the_pm_a_board_and_leaves_the_ranking_alone(
     assert result.ok and result.snapshot is not None, result.reason
     board = result.snapshot["conviction_board"]
     assert [r["symbol"] for r in board["screens"]["watchlist"]] == ["WATCH"]
-    assert board["screens"]["watchlist"][0]["setup"] == "sudden_drop"
+    assert board["screens"]["watchlist"][0]["setup"] == "oversold"
     assert {r["symbol"] for r in result.snapshot["ranked"]} <= {"TEST_A", "TEST_B"}
     assert "idea_board" not in result.snapshot
     saved = load_board(tmp_state)

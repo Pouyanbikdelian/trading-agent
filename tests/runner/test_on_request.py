@@ -156,6 +156,8 @@ class TestWatchers:
         state = {
             "risk": True,
             "since": "2026-11-23",
+            "as_of": "2026-12-31",
+            "phase": "nervous",
             "sp": 7234.0,
             "average": 7383.0,
             "clear_above": 7457.0,
@@ -222,9 +224,14 @@ class TestWatchers:
 
         runner._run_market_signal_async = signal  # type: ignore[method-assign]
         asyncio.run(main())
-        (tmp_path / "market_signal.json").write_text('{"risk": false}')
+        # Written by the version before the three kinds of market: of no use.
+        old = {"risk": False, "as_of": datetime.now(tz=timezone.utc).date().isoformat()}
+        (tmp_path / "market_signal.json").write_text(json.dumps(old))
         asyncio.run(main())
-        assert ran == ["signal"]
+        assert ran == ["signal", "signal"]
+        (tmp_path / "market_signal.json").write_text(json.dumps({**old, "phase": "calm"}))
+        asyncio.run(main())
+        assert ran == ["signal", "signal"]
 
     def test_silence_is_reported(self, tmp_path: Path) -> None:
         from trading.runtime.ops_watch import check_watchers
@@ -255,3 +262,25 @@ def test_the_start_message_says_nothing_is_scheduled(
         get_job=lambda _id: SimpleNamespace(next_run_time=None)
     )
     assert "only when you ask: /cycle" in runner._format_runner_started_message(recon_note="")
+
+
+def test_the_start_message_names_the_market_and_the_plan(
+    runner: Runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    changed = runner_module.settings.model_copy(
+        update={"desk_style": "conviction", "idle_fund": "QQQ", "max_fund_pct": 0.0}
+    )
+    monkeypatch.setattr(runner_module, "settings", changed)
+    monkeypatch.setattr("trading.core.config.settings", changed)
+    runner._scheduler = SimpleNamespace(  # type: ignore[assignment]
+        get_job=lambda _id: SimpleNamespace(next_run_time=None)
+    )
+    assert "the reading comes in a few minutes" in runner._format_runner_started_message(
+        recon_note=""
+    )
+    today = datetime.now(tz=timezone.utc).date().isoformat()
+    reading = {"risk": False, "phase": "calm", "as_of": today}
+    (tmp_path / "market_signal.json").write_text(json.dumps(reading))
+    text = runner._format_runner_started_message(recon_note="")
+    assert "🟢 Normal" in text and "Nasdaq 100 fund (QQQ)" in text
+    assert "MAX_FUND_PCT is not set" in text  # half switched on, and it says so

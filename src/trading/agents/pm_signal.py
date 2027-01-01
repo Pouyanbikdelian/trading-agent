@@ -119,6 +119,9 @@ class PMSignalResult:
     #: It must reach the approval card: the operator's /approve is then the
     #: only human check on that decision, and they need to know it.
     review_warning: str = ""
+    #: Instrument keys the decision leaves as they are (conviction style). The
+    #: caller takes the size from the account, not from the target weight.
+    kept: set[str] = field(default_factory=set)
 
     @property
     def ok(self) -> bool:
@@ -348,7 +351,8 @@ def load_pm_signal(
             pass
 
     weights = raw.get("weights") or {}
-    if not isinstance(weights, dict) or not weights:
+    all_cash = raw.get("all_cash") is True and weights == {}
+    if not isinstance(weights, dict) or not (weights or all_cash):
         return PMSignalResult(
             None, "PM decision carries no weights", decided_at=decided_at, age_hours=age_h
         )
@@ -401,7 +405,7 @@ def load_pm_signal(
         logger.bind(component="pm_signal").warning(
             f"PM targets not tradeable in this universe, weight goes to cash: {sorted(dropped)}"
         )
-    if not keyed:
+    if not keyed and not all_cash:
         return PMSignalResult(
             None,
             (
@@ -425,6 +429,7 @@ def load_pm_signal(
             f"PM exiting {len(exiting)} name(s) held last cycle: {sorted(exiting)}"
         )
 
+    kept = {_instrument_for(str(s).upper()).key for s in raw.get("kept") or []} & set(keyed)
     gross = sum(keyed.values())
     signal = Signal(
         ts=decided_at,
@@ -455,6 +460,7 @@ def load_pm_signal(
         sleeve_pct=sleeve_pct,
         exiting=exiting,
         review_warning=review_warning,
+        kept=kept,
     )
 
 

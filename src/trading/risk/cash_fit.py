@@ -37,9 +37,10 @@ makes it smaller, and the original check still has the last word.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from trading.core.types import AssetClass, Order, Side
+from trading.core.types import AssetClass, Instrument, Order, Side
 
 #: Marks the decisions this module produces so the cycle can lift them
 #: onto the operator's card rather than burying them in the log.
@@ -84,6 +85,68 @@ class CashFit:
                 line += f" — dropped {', '.join(gone)} (below one share)"
             out.append(line)
         return out
+
+
+#: The same for the fund for waiting money, which has its own line on the card.
+FUND_PREFIX = "waiting money"
+
+
+def companies_first(
+    orders: list[Order],
+    *,
+    fund: Instrument,
+    sellable: float,
+    cash_by_currency: dict[str, float],
+    base_currency: str,
+    last_prices: dict[str, float],
+    new_sell: Callable[[float], Order],
+    allowed_debit: float = 0.0,
+    safety_margin: float = CASH_SAFETY_MARGIN,
+) -> tuple[list[Order], str | None]:
+    """Give the companies their full size and the fund whatever is left.
+
+    Every other basket shrinks line by line alike when cash is short. But the
+    fund is only where money waits, so it must not make the companies smaller:
+    it buys with what is left after them, and when nothing is, part of it is
+    sold to pay for them. ``sellable`` is how many shares of it may be sold.
+    Returns the basket and a line for the card, or None when nothing changed.
+    """
+    price = float(last_prices.get(fund.key, 0.0) or 0.0)
+    if price <= 0:
+        return orders, None
+    planned = next((o for o in orders if o.instrument.key == fund.key), None)
+    currency = fund.currency or base_currency
+    bought = sold = 0.0
+    for order in orders:
+        if order is planned or (order.instrument.currency or base_currency) != currency:
+            continue
+        value = float(order.quantity) * float(last_prices.get(order.instrument.key, 0.0) or 0.0)
+        if order.side == Side.BUY:
+            bought += value
+        else:
+            sold += value
+    spendable = 1.0 - min(max(safety_margin, 0.0), 1.0)
+    budget = cash_by_currency.get(currency, 0.0) + sold + max(allowed_debit, 0.0)
+    left = max(budget, 0.0) * spendable - bought
+    change = 0.0  # planned change in shares: plus is a purchase
+    if planned is not None:
+        change = planned.quantity if planned.side == Side.BUY else -planned.quantity
+    # A sale only brings in what the safety margin leaves of it. Round against
+    # the fund both ways, so that the companies really can be paid.
+    most = math.floor(left / price) if left >= 0 else -math.ceil(-left / spendable / price)
+    final = max(min(change, most), -max(sellable, 0.0))
+    if final == change:
+        return orders, None
+    rest = [o for o in orders if o is not planned]
+    if final < 0:
+        line = f"{FUND_PREFIX}: {abs(final):g} {fund.symbol} sold to pay for the companies"
+        return [new_sell(abs(final)), *rest], line
+    if final > 0 and planned is not None:
+        rest.append(planned.model_copy(update={"quantity": final}))
+    return rest, (
+        f"{FUND_PREFIX}: {fund.symbol} gets what the companies leave, {currency} "
+        f"{final * price:,.0f} instead of {change * price:,.0f}"
+    )
 
 
 def _is_whole_share(order: Order) -> bool:
@@ -140,7 +203,7 @@ def fit_orders_to_cash(
         # basket that fits only by spending the very last franc is the
         # same risk as one that does not fit, so it is trimmed too.
         limit = max(budget, 0.0) * spendable
-        if need <= limit:
+        if need <= limit * (1 + 1e-9):
             continue
         factors[ccy] = limit / need
 

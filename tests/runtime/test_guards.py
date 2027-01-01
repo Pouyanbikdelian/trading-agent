@@ -235,3 +235,29 @@ def test_a_conviction_holding_can_warn_instead_of_sell(tmp_path: Path, monkeypat
     # Told once a week, not every five minutes.
     assert not any("GEN" in a for a in pass_(60.0, days=1)["alerts"])
     assert any("GEN" in a for a in pass_(60.0, days=8)["alerts"])
+
+
+def test_the_fund_is_never_sold_at_a_stop(tmp_path: Path, monkeypatch) -> None:
+    """The risk alarm sells it. A stop would sell it in a normal market for nothing."""
+    from trading.runtime.guards import alert_only_names
+
+    monkeypatch.delenv("GUARD_CONVICTION", raising=False)
+    monkeypatch.setattr("trading.agents.market_plan.fund_symbol", lambda: "QQQ")
+    kept = alert_only_names(tmp_path)
+    assert kept == {"QQQ"}
+
+    def pass_(px: float) -> dict:
+        return check_guards(
+            tmp_path,
+            tmp_path,
+            positions=[_pos("QQQ")],
+            prices={"QQQ": px},
+            equity=None,
+            alert_only=kept,
+            now=NOW,
+        )
+
+    pass_(100.0)
+    fell = pass_(70.0)
+    assert fell["exits"] == []
+    assert any("sold when the risk alarm starts" in a for a in fell["alerts"])

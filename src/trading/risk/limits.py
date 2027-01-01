@@ -20,6 +20,34 @@ from pydantic import BaseModel, ConfigDict, Field
 from trading.core.config import Settings
 
 
+def fit_total(
+    weights: dict[str, float],
+    limit: float,
+    *,
+    fund: str | None = None,
+    keep: frozenset[str] = frozenset(),
+) -> tuple[dict[str, float], float]:
+    """Bring total exposure down to ``limit``. Returns the weights and the cut.
+
+    The fund for waiting money gives way first. It takes what the companies
+    leave, so a full book must not make every company smaller. What is then
+    still too much comes off all other positions alike, except those in ``keep``:
+    the limit stops purchases next to them and does not sell them. The second
+    value is the factor those other positions were cut by, 1.0 for none.
+    """
+    out = dict(weights)
+    total = sum(abs(w) for w in out.values())
+    if fund is not None and out.get(fund, 0.0) > 0 and total > limit:
+        gives = min(out[fund], total - limit)
+        out[fund] -= gives
+        total -= gives
+    if total <= limit * (1 + 1e-12):
+        return out, 1.0
+    fixed = sum(abs(w) for k, w in out.items() if k in keep)
+    scale = max(0.0, limit - fixed) / (total - fixed) if total > fixed else 1.0
+    return {k: w if k in keep else w * scale for k, w in out.items()}, scale
+
+
 class RiskLimits(BaseModel):
     """Caps applied by the risk manager. Values are fractions of equity
     (or fractions of the daily/peak equity for kill switches)."""
@@ -28,6 +56,13 @@ class RiskLimits(BaseModel):
 
     max_position_pct: float = Field(default=0.10, gt=0.0, le=1.0)
     """Per-instrument cap. |position_value| <= max_position_pct * equity."""
+
+    fund_symbol: str = Field(default="")
+    max_fund_pct: float = Field(default=0.0, ge=0.0, le=1.0)
+    """The one exception to the cap above: the broad index fund that holds the
+    desk's waiting money (IDLE_FUND). Both must be set by the owner. It also
+    stays out of the sector cap, because 100 companies are not one sector. Every
+    other limit applies to it: gross exposure, cash, the kill switches."""
 
     allow_short: bool = Field(default=False)
     """Invariant: when False (default — this is a long-only system), no
@@ -107,11 +142,26 @@ class RiskLimits(BaseModel):
     Set generously (50%) so it can only ever catch the absurd. Below it
     the kill switches behave exactly as before."""
 
+    def is_fund(self, key: str) -> bool:
+        """True for the fund for waiting money, once the owner gave it a cap of its own.
+
+        ``key`` is an instrument key such as ``etf:QQQ``, or a bare symbol.
+        """
+        return self.max_fund_pct > 0 and key.rsplit(":", 1)[-1].upper() == self.fund_symbol
+
+    def cap_for(self, key: str) -> float:
+        """The per-position cap that applies to this instrument."""
+        if self.is_fund(key):
+            return max(self.max_position_pct, self.max_fund_pct)
+        return self.max_position_pct
+
     @classmethod
     def from_settings(cls, settings: Settings) -> RiskLimits:
         """Default factory honoring values from ``.env``."""
         return cls(
             max_position_pct=settings.max_position_pct,
+            fund_symbol=str(getattr(settings, "idle_fund", "") or "").strip().upper(),
+            max_fund_pct=float(getattr(settings, "max_fund_pct", 0.0) or 0.0),
             max_gross_exposure=settings.max_gross_exposure,
             max_daily_loss_pct=settings.max_daily_loss_pct,
             max_drawdown_pct=settings.max_drawdown_pct,

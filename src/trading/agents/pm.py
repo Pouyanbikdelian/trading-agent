@@ -839,7 +839,10 @@ def _weight_changes(before: dict[str, float], after: dict[str, float]) -> list[d
 
 
 def _clamp_weights_with_audit(
-    raw: Any, stocks: tuple[str, ...] = (), blocked: frozenset[str] = frozenset()
+    raw: Any,
+    stocks: tuple[str, ...] = (),
+    blocked: frozenset[str] = frozenset(),
+    per_stock: float | None = None,
 ) -> tuple[dict[str, float], list[dict[str, Any]]]:
     """Apply PM hard constraints and retain facts about every weight clamp.
 
@@ -867,7 +870,7 @@ def _clamp_weights_with_audit(
     weights: dict[str, float] = {}
     per_name_changes: list[dict[str, Any]] = []
     for symbol, requested_weight in requested.items():
-        maximum = MAX_WEIGHT_PER_NAME if symbol in UNIVERSE else MAX_WEIGHT_PER_STOCK
+        maximum = MAX_WEIGHT_PER_NAME if symbol in UNIVERSE else per_stock or MAX_WEIGHT_PER_STOCK
         clamped_weight = min(requested_weight, maximum)
         weights[symbol] = clamped_weight
         if clamped_weight != requested_weight:
@@ -1258,6 +1261,7 @@ def run_agent_pm(
     desk = None
     board = board_of(context)
     if board is not None:
+        from trading.agents.conviction import MAX_WEIGHT as CONVICTION_MAX_WEIGHT
         from trading.agents.conviction_pm import CONVICTION_CHARTER, prepare
 
         desk = prepare(
@@ -1271,6 +1275,7 @@ def run_agent_pm(
         )
         charter, context, stocks = CONVICTION_CHARTER, desk.context, desk.allowed
         held |= desk.hands_off
+        prior_weights = desk.real_weights(prior_weights, px)
     review_plan = (
         desk.review_plan
         if desk
@@ -1389,7 +1394,10 @@ def run_agent_pm(
     _write_record(audit_directory, "attempt-1.json", {"response": out})
 
     weights, clamp_adjustments = _clamp_weights_with_audit(
-        out.get("target_weights"), stocks, blocked=held | excluded
+        out.get("target_weights"),
+        stocks,
+        blocked=held | excluded,
+        per_stock=CONVICTION_MAX_WEIGHT if desk else None,
     )
     # Late pricing for newly targeted names not already marked.
     need_px = [s for s in weights if s not in px]
@@ -1398,8 +1406,13 @@ def run_agent_pm(
     unpriced_targets = [s for s in weights if s not in px]
     for s in unpriced_targets:
         weights.pop(s)  # no mark, no trade — that weight stays in cash
+    sentinel_cap = SENTINEL_MAX_GROSS if sentinel_state.get("fired_within_24h") is True else None
     if desk:
-        weights = desk.enforce(weights, prior_weights, px, held | excluded)
+        # Here the cap stops purchases and sells nothing: the desk holds through a
+        # fall, and the risk alarm decides about the fund (agents/market_plan.py).
+        weights = desk.enforce(
+            weights, prior_weights, px, held | excluded, limit=sentinel_cap or 1.0
+        )
     hard_clamp_adjustments = _surviving_clamp_adjustments(clamp_adjustments, set(weights))
     raw_targets = out.get("target_weights") or {}
     raw_symbols = (
@@ -1414,21 +1427,24 @@ def run_agent_pm(
     # ``last_run.json`` and the simulated holdings describe the same,
     # executable target.  Scaling after unpriced symbols are removed leaves
     # their allocation in cash rather than silently redistributing it.
-    sentinel_cap = SENTINEL_MAX_GROSS if sentinel_state.get("fired_within_24h") is True else None
     gross_before_sentinel_cap = _gross_weight(weights)
     sentinel_cap_scaled = False
-    if sentinel_cap is not None:
+    if sentinel_cap is not None and not desk:
         weights, sentinel_cap_scaled = _cap_gross(weights, sentinel_cap)
     gross_weight = _gross_weight(weights)
+    # The model answers for the companies it picked, not for the fund.
+    answered = desk.stocks(weights) if desk else weights
+    # Kept holdings may be above the cap. Then there is no cash floor to explain.
+    cash_cap = None if sentinel_cap and _gross_weight(answered) > sentinel_cap else sentinel_cap
     reasoning_review = _check_contract(
-        out, review_plan, weights, payload["evidence_catalog"], decision_at, sentinel_cap
+        out, review_plan, answered, payload["evidence_catalog"], decision_at, cash_cap
     )
     if reasoning_review["issues"]:
         repair_payload = json.loads(prompt)
         repair_payload["reasoning_repair"] = {
             "original_response": out,
             "issues": reasoning_review["issues"],
-            "locked_final_weights": weights,
+            "locked_final_weights": answered,
             "instruction": "Repair reasoning fields only, using these exact final targets. Do not change target_weights or structured_exceptions. No new facts or sources may be invented.",
         }
         repair_prompt = json.dumps(repair_payload, default=str)
@@ -1450,7 +1466,7 @@ def run_agent_pm(
                 if field in repaired:
                     out[field] = repaired[field]
             reasoning_review = _check_contract(
-                out, review_plan, weights, payload["evidence_catalog"], decision_at, sentinel_cap
+                out, review_plan, answered, payload["evidence_catalog"], decision_at, cash_cap
             )
         except Exception as e:
             if not (audit_directory / "attempt-2.json").exists():
@@ -1703,6 +1719,11 @@ def run_agent_pm(
         "hard_clamp_adjustments": hard_clamp_adjustments,
         "gross_weight": gross_weight,
         "cash_weight": max(0.0, 1.0 - gross_weight),
+        # An empty target is normally a fault and the bridge refuses it. In a
+        # nervous market with nothing worth buying it is the decision, and the
+        # bridge has to carry out the sales it implies.
+        "all_cash": bool(desk and desk.all_cash(weights)),
+        "kept": desk.kept if desk else [],
         "sentinel_cap_active": sentinel_cap is not None,
         "sentinel_deployment_cap": sentinel_cap,
         "gross_weight_before_sentinel_cap": (
@@ -1960,8 +1981,10 @@ def format_account_translation(
 
 _SOURCE_LABEL = {
     "watchlist": "your watchlist",
-    "sudden_drop": "sudden drop",
-    "on_sale": "on sale",
+    "agents": "named by the agents",
+    "solid": "solid winners",
+    "fallen": "after a hard fall",
+    "momentum": "big demand, near the high",
     "momentum_slow": "momentum",
     "momentum_fast_rel": "fast rel-strength",
     "pullback_support": "pullback to support",

@@ -516,19 +516,21 @@ def format_news(result: dict[str, Any], *, title: str | None = None) -> str:
             lines.append(_head(story["symbol"], None, facts.get(story["symbol"], {}), now))
             lines += _story_lines(story, now)
     if digest:
-        from trading.agents.conviction import DEEP, ON_SALE
+        from trading.agents.conviction import FALLEN, HEAVY
 
         cheap = sorted(
             (facts[s]["off_high"], s)
             for s in result["watchlist"]
-            if facts.get(s, {}).get("off_high", 0.0) <= ON_SALE
+            if facts.get(s, {}).get("off_high", 0.0) <= FALLEN
         )
-        low = ", ".join(f"{s} {off:.0%}" for off, s in cheap if off <= DEEP)
-        near = ", ".join(f"{s} {off:.0%}" for off, s in cheap if off > DEEP)
+        low = ", ".join(f"{s} {off:.0%}" for off, s in cheap if off <= HEAVY)
+        near = ", ".join(f"{s} {off:.0%}" for off, s in cheap if off > HEAVY)
         if low:
-            lines += ["", f"🛒 *Watchlist, genuinely low* ({-DEEP:.0%}+ below the high): {low}"]
+            lines += ["", f"🛒 *Watchlist, heavily beaten down* ({-HEAVY:.0%}+): {low}"]
         if near:
-            lines += ["", f"👣 *Getting there* ({-ON_SALE:.0%}+): {near}"]
+            lines += ["", f"👣 *Watchlist, {-FALLEN:.0%}+ below the high:* {near}"]
+        if cheap:
+            lines.append("_`/board` says which of them are ready to buy._")
     if result.get("failed"):
         lines += ["", f"⚠️ _no news feed for {', '.join(result['failed'])} this time_"]
     lines += ["", "_Free feeds, no Claude run, nothing to approve._"]

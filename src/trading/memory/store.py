@@ -1963,6 +1963,14 @@ class MemoryStore:
         )
         return sid
 
+    def shadow_symbols(self, origin: str, since: datetime | None = None) -> set[str]:
+        """Names recorded under ``origin``, to count each case once."""
+        rows = self.conn.execute(
+            "SELECT DISTINCT symbol FROM shadow WHERE origin = ? AND ts >= ?",
+            (origin, since.timestamp() if since else 0.0),
+        )
+        return {str(r["symbol"]) for r in rows}
+
     # The legs a shadow row is graded at, and the column pair each fills.
     # Calendar days. The two long ones came with the conviction desk, which
     # holds for about a year (2027-01-01).

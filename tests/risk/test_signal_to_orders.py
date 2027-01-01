@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from tests.risk.conftest import instruments_dict, signal_from
-from trading.core.types import AccountSnapshot, AssetClass, Instrument, Position, Side
+from trading.core.types import AccountSnapshot, AssetClass, Instrument, Order, Position, Side
 
 
 def test_per_position_cap_scales_only_offenders(mgr, aapl, msft, account_100k, t0) -> None:
@@ -600,3 +600,173 @@ def test_unfilled_buy_does_not_expand_sellable_base(mgr, aapl, account_100k, t0)
     assert len(orders) == 1
     assert orders[0].side == Side.SELL
     assert orders[0].quantity == pytest.approx(100.0)  # never 150
+
+
+class TestTheFundForWaitingMoney:
+    """One broad index fund may be bigger than a stock, once the owner says so."""
+
+    FUND = Instrument(symbol="QQQ", asset_class=AssetClass.ETF)
+
+    def orders(self, mgr, aapl, account, t0, **limits) -> tuple[dict[str, float], list[str]]:
+        mgr.limits = mgr.limits.model_copy(update=limits)
+        out, decisions = mgr.signal_to_orders(
+            signal_from(t0, {"etf:QQQ": 0.70, "equity:AAPL": 0.25}),
+            account=account,
+            last_prices={"etf:QQQ": 100.0, "equity:AAPL": 100.0},
+            instruments=instruments_dict(aapl, self.FUND),
+            sector_map={"etf:QQQ": "Unknown", "equity:AAPL": "Technology"},
+        )
+        return {o.instrument.symbol: o.quantity for o in out}, [d.reason for d in decisions]
+
+    def test_its_own_cap_applies_and_no_sector_cap(self, mgr, aapl, account_100k, t0) -> None:
+        sizes, _ = self.orders(mgr, aapl, account_100k, t0, fund_symbol="QQQ", max_fund_pct=0.60)
+        assert sizes["QQQ"] == pytest.approx(600.0)
+        assert sizes["AAPL"] == pytest.approx(100.0)  # a stock keeps the usual 10%
+
+    def test_the_companies_come_first_when_cash_is_short(self, mgr, aapl, account_100k, t0) -> None:
+        """Half the cash, and the company still gets its full size."""
+        account = account_100k.model_copy(update={"cash": 50_000.0})
+        sizes, reasons = self.orders(mgr, aapl, account, t0, fund_symbol="QQQ", max_fund_pct=0.7)
+        assert sizes == {"AAPL": 100.0, "QQQ": 395.0}  # 1% of the cash stays back
+        assert any("QQQ gets what the companies leave" in r for r in reasons)
+
+    def test_the_fund_is_sold_to_pay_for_a_company(self, mgr, aapl, t0) -> None:
+        held = Position(instrument=self.FUND, quantity=700, avg_price=100.0)
+        account = AccountSnapshot(
+            ts=t0, cash=1_000.0, equity=100_000.0, positions={"etf:QQQ": held}
+        )
+        mgr.limits = mgr.limits.model_copy(update={"fund_symbol": "QQQ", "max_fund_pct": 0.7})
+        orders, decisions = mgr.signal_to_orders(
+            signal_from(t0, {"equity:AAPL": 0.10, "etf:QQQ": 0.70}),
+            account=account,
+            last_prices={"etf:QQQ": 100.0, "equity:AAPL": 100.0},
+            instruments=instruments_dict(aapl, self.FUND),
+        )
+        # The sale goes out first, and it covers the purchase with the safety margin.
+        assert [(o.instrument.symbol, o.side, o.quantity) for o in orders] == [
+            ("QQQ", Side.SELL, 92.0),
+            ("AAPL", Side.BUY, 100.0),
+        ]
+        assert any("92 QQQ sold to pay for the companies" in d.reason for d in decisions)
+
+    def test_by_default_it_is_capped_like_any_stock(self, mgr, aapl, account_100k, t0) -> None:
+        sizes, reasons = self.orders(mgr, aapl, account_100k, t0, fund_symbol="QQQ")
+        assert sizes["QQQ"] == pytest.approx(100.0)
+        assert any("per-position cap on etf:QQQ" in r for r in reasons)
+
+    def test_total_exposure_still_binds(self, mgr, aapl, account_100k, t0) -> None:
+        sizes, _ = self.orders(
+            mgr,
+            aapl,
+            account_100k,
+            t0,
+            fund_symbol="QQQ",
+            max_fund_pct=0.90,
+            max_gross_exposure=0.40,
+        )
+        assert sizes == {"AAPL": 100.0, "QQQ": 300.0}  # the fund gives way, not the company
+
+    def test_the_settings_reach_the_limits(self) -> None:
+        from trading.core.config import settings
+        from trading.risk.limits import RiskLimits
+
+        mine = settings.model_copy(update={"idle_fund": " qqq ", "max_fund_pct": 0.7})
+        limits = RiskLimits.from_settings(mine)
+        assert limits.cap_for("etf:QQQ") == 0.7
+        assert limits.cap_for("equity:AAPL") == limits.max_position_pct
+
+
+class TestPositionsHeldThroughAFall:
+    """``protect``: the owner holds these until the rebound. Limits stop purchases, not them."""
+
+    def orders(self, mgr, account, t0, aapl, msft, protect, **limits) -> tuple[dict, list[str]]:
+        mgr.limits = mgr.limits.model_copy(update=limits)
+        held = float(account.positions["equity:AAPL"].quantity) * 100 / account.equity
+        out, decisions = mgr.signal_to_orders(
+            signal_from(t0, {"equity:AAPL": held, "equity:MSFT": 0.10}),
+            account=account,
+            last_prices={"equity:AAPL": 100.0, "equity:MSFT": 100.0},
+            instruments=instruments_dict(aapl, msft),
+            sector_map={"equity:AAPL": "Technology", "equity:MSFT": "Technology"},
+            keep=frozenset({"equity:AAPL"}),
+            protect=protect,
+        )
+        sizes = {o.instrument.symbol: o.quantity * (1 if o.side == Side.BUY else -1) for o in out}
+        return sizes, [d.reason for d in decisions]
+
+    @pytest.fixture
+    def account(self, aapl, t0) -> AccountSnapshot:
+        held = Position(instrument=aapl, quantity=160, avg_price=50.0)
+        return AccountSnapshot(
+            ts=t0, cash=84_000.0, equity=100_000.0, positions={"equity:AAPL": held}
+        )
+
+    def test_one_that_has_grown_above_the_limit_stays(self, mgr, aapl, msft, account, t0) -> None:
+        sizes, _ = self.orders(mgr, account, t0, aapl, msft, frozenset())
+        assert sizes["AAPL"] == -60.0  # the usual limit sells the winner
+        sizes, reasons = self.orders(mgr, account, t0, aapl, msft, frozenset({"equity:AAPL"}))
+        assert sizes == {"MSFT": 100.0}
+        assert any("AAPL has grown to 16% of the account" in r for r in reasons)
+
+    def test_it_still_counts_and_leaves_less_room(self, mgr, aapl, msft, account, t0) -> None:
+        protect = frozenset({"equity:AAPL"})
+        sizes, _ = self.orders(mgr, account, t0, aapl, msft, protect, max_sector_exposure=0.20)
+        assert sizes == {"MSFT": 40.0}
+        sizes, _ = self.orders(mgr, account, t0, aapl, msft, protect, max_gross_exposure=0.10)
+        assert sizes == {}
+
+    def test_a_kept_position_ignores_an_order_still_working(self, mgr, aapl, account, t0) -> None:
+        """Left alone means left alone: a queued purchase of his is not sold again."""
+        queued = Order(
+            client_order_id="manual-1",
+            instrument=aapl,
+            side=Side.BUY,
+            quantity=10,
+            created_at=t0,
+        )
+        mgr.limits = mgr.limits.model_copy(update={"max_position_pct": 0.5})
+        for keep, expected in ((frozenset(), 1), (frozenset({"equity:AAPL"}), 0)):
+            orders, _ = mgr.signal_to_orders(
+                signal_from(t0, {"equity:AAPL": 0.16}),
+                account=account,
+                last_prices={"equity:AAPL": 100.0},
+                instruments=instruments_dict(aapl),
+                pending_orders=[queued],
+                keep=keep,
+            )
+            assert len(orders) == expected
+
+    def test_the_fund_is_never_protected(self, mgr, aapl, t0) -> None:
+        fund = Instrument(symbol="QQQ", asset_class=AssetClass.ETF)
+        held = Position(instrument=fund, quantity=700, avg_price=100.0)
+        account = AccountSnapshot(
+            ts=t0, cash=30_000.0, equity=100_000.0, positions={"etf:QQQ": held}
+        )
+        limits = {"fund_symbol": "QQQ", "max_fund_pct": 0.9, "max_gross_exposure": 0.6}
+        mgr.limits = mgr.limits.model_copy(update=limits)
+        both = frozenset({"etf:QQQ"})
+        orders, _ = mgr.signal_to_orders(
+            signal_from(t0, {"etf:QQQ": 0.70, "equity:AAPL": 0.10}),
+            account=account,
+            last_prices={"etf:QQQ": 100.0, "equity:AAPL": 100.0},
+            instruments=instruments_dict(aapl, fund),
+            keep=both,
+            protect=both,
+        )
+        assert [(o.instrument.symbol, o.quantity) for o in orders] == [("QQQ", 200), ("AAPL", 100)]
+
+    def test_a_target_worked_out_from_the_shares_sells_none(self, mgr, aapl, t0) -> None:
+        """41 shares came back as 40.9999999999, and the basket sold one."""
+        for shares in range(1, 400):
+            held = Position(instrument=aapl, quantity=shares, avg_price=123.45)
+            account = AccountSnapshot(
+                ts=t0, cash=1e6, equity=89_906.57, positions={"equity:AAPL": held}
+            )
+            mgr.limits = mgr.limits.model_copy(update={"max_position_pct": 1.0})
+            orders, _ = mgr.signal_to_orders(
+                signal_from(t0, {"equity:AAPL": shares * 123.45 / 89_906.57}),
+                account=account,
+                last_prices={"equity:AAPL": 123.45},
+                instruments=instruments_dict(aapl),
+            )
+            assert orders == [], shares

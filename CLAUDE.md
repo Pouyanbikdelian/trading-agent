@@ -60,7 +60,7 @@ docs/           system_map, LEARNING_ARCHITECTURE, GO_LIVE, DRILLS, incidents, d
 
 ## How stocks are picked (Phase 14)
 
-`DESK_STYLE=conviction` (the default since 2027-01-01): best-in-class companies at a genuinely low price, the owner's watchlist first, held for about a year, cycles only on request. Design, evidence and the ideas that failed: `docs/CONVICTION_DESK.md`. The rules are code (`agents/conviction.py`), not prompt text. `classic` is the momentum ranking and the eight-voice committee; `tests/conftest.py` runs the older tests on it, and conviction tests switch the style on themselves.
+`DESK_STYLE=conviction` (the default since 2027-01-01): eight stocks at most, the owner's own included, of three kinds: solid winners (giants on a dip), rebounds (strong companies after a hard fall, picked by rebound power) and big demand (fast-growing sales, with momentum near the high or rising again after a long fall). Eight is a ceiling, never a goal. The kind of market decides what may be bought and where the other money waits (`agents/market_plan.py`); the rest of the rules are in `agents/conviction.py`. Names come from the index, the owner's watchlist and the agents. Cycles run only on request, and he scales proposals down himself: never propose a reduced size, and never top up a holding. Design, evidence and the ideas that failed: `docs/CONVICTION_DESK.md`. Before changing a rule, run `scripts/market_plan_study.py`, and include purchases that are not a year old yet. The rules are code, not prompt text. `classic` is the momentum ranking and the eight-voice committee; `tests/conftest.py` runs the older tests on it, and conviction tests switch the style on themselves.
 
 ## The learning layer (Phase 13, advisory only)
 

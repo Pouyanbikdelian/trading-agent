@@ -59,7 +59,8 @@ def fetch_fundamentals_yf(
     out: dict[str, Fundamentals] = {}
     for sym in symbols:
         try:
-            info: dict[str, Any] = downloader.Ticker(sym).info or {}
+            ticker = downloader.Ticker(sym)
+            info: dict[str, Any] = ticker.info or {}
         except Exception as e:
             logger.bind(symbol=sym).warning(f"fundamentals fetch failed: {e!r}")
             continue
@@ -73,11 +74,13 @@ def fetch_fundamentals_yf(
                 de = None
         fcf = _safe_float(info.get("freeCashflow"))
         revenue = _safe_float(info.get("totalRevenue"))
+        cap = _safe_float(info.get("marketCap"))
+        giant, today = (cap or 0.0) >= YEARLY_FROM, datetime.now(tz=timezone.utc).date().isoformat()
         out[sym] = Fundamentals(
             symbol=sym,
             sector=info.get("sector"),
             industry=info.get("industry"),
-            market_cap=_safe_float(info.get("marketCap")),
+            market_cap=cap,
             roe=_safe_float(info.get("returnOnEquity")),
             debt_to_equity=de,
             profit_margin=_safe_float(info.get("profitMargins")),
@@ -91,10 +94,30 @@ def fetch_fundamentals_yf(
             return_on_assets=_safe_float(info.get("returnOnAssets")),
             trailing_pe=_safe_float(info.get("trailingPE")),
             forward_pe=_safe_float(info.get("forwardPE")),
-            as_of=datetime.now(tz=timezone.utc).date().isoformat(),
+            worst_margin=_worst_margin(sym, ticker) if giant else None,
+            yearly_as_of=today if giant else None,
+            as_of=today,
         )
         time.sleep(pause_seconds)
     return out
+
+
+#: From this market value on, the yearly accounts are fetched too (one more request).
+YEARLY_FROM = 3e11
+
+
+def _worst_margin(symbol: str, ticker: Any) -> float | None:
+    """The lowest yearly profit margin Yahoo has (four years), or None."""
+    try:
+        table = ticker.get_income_stmt(freq="yearly")
+        profit, sales = (
+            pd.to_numeric(table.loc[row], errors="coerce") for row in ("NetIncome", "TotalRevenue")
+        )
+        margins = (profit / sales.where(sales > 0)).dropna()
+    except Exception as e:
+        logger.bind(symbol=symbol).warning(f"no yearly accounts: {e!r}")
+        return None
+    return float(margins.min()) if len(margins) >= 3 else None
 
 
 def _safe_float(v: Any) -> float | None:
@@ -116,9 +139,14 @@ MAX_ROW_AGE_DAYS = 30
 
 
 def _row_is_current(row: Fundamentals | None, today: date, max_age_days: int) -> bool:
-    """False for a missing, undated (pre-2027 cache) or old row."""
+    """False for a missing, undated (pre-2027 cache) or old row.
+
+    A giant without its yearly accounts is asked for at once, and then once a day.
+    """
     if row is None or not row.as_of:
         return False
+    if (row.market_cap or 0.0) >= YEARLY_FROM and row.worst_margin is None:
+        return row.yearly_as_of == today.isoformat()
     try:
         return (today - date.fromisoformat(row.as_of)).days <= max_age_days
     except ValueError:

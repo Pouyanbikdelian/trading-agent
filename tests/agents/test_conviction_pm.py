@@ -13,13 +13,32 @@ from trading.agents import company_check
 from trading.agents.conviction import load_book, save_book, unavailable_board
 from trading.agents.conviction_pm import CONVICTION_CHARTER
 from trading.agents.pm import PM_CHARTER, format_pm_digest, run_agent_pm
-from trading.agents.pm_signal import load_pm_signal
+from trading.agents.pm_signal import load_pm_signal, save_targets
 from trading.memory import MemoryStore
 from trading.selection.screens import Fundamentals
 
 #: What the broker holds. MINE was never bought by the desk; OLD (see ``own``) was.
 ACCOUNT: dict[str, float] = {}
-PRICES = {"GOOD": 100.0, "BAD": 50.0, "OLD": 80.0, "MINE": 300.0, "SPY": 500.0}
+PRICES = {"GOOD": 100.0, "BAD": 50.0, "OLD": 80.0, "MINE": 300.0, "SPY": 500.0, "QQQ": 600.0}
+
+
+def market(state: Path, phase: str, **changes: Any) -> None:
+    """Save a market reading, as runtime/market_signal.py does after the close."""
+    reading = {
+        "as_of": datetime.now(tz=timezone.utc).date().isoformat(),
+        "phase": phase,
+        "risk": phase != "calm",
+        "since": "2026-11-23",
+        "sp": 7234.0,
+        "average": 7383.0,
+        "clear_above": 7457.0,
+        "high": 7800.0,
+        "off_high": -0.07,
+        "vix": 18.0,
+        "realised": 15.0,
+        **changes,
+    }
+    (state / "market_signal.json").write_text(json.dumps(reading))
 
 
 def row(symbol: str, source: str, **extra: Any) -> dict[str, Any]:
@@ -28,15 +47,16 @@ def row(symbol: str, source: str, **extra: Any) -> dict[str, Any]:
         "source": source,
         "name": f"{symbol} Inc",
         "sector": "Technology",
-        "setup": "sudden_drop",
-        "full_size": True,
+        "setup": "oversold",
+        "waiting_for": [],
+        "kind": "rebound",
+        "rebound_power": 2.1,
         "quality_share": 1.0,
         "quality_failed": [],
         "last": PRICES[symbol],
         "high_52w": PRICES[symbol] * 1.6,
         "off_52w_high": -0.375,
         "above_52w_low": 0.05,
-        "buy_zone_below": PRICES[symbol] * 1.2,
         "drop_vs_spy": -0.12,
         "drop_date": datetime.now(tz=timezone.utc).date().isoformat(),
         "drop_sessions_ago": 3,
@@ -46,16 +66,16 @@ def row(symbol: str, source: str, **extra: Any) -> dict[str, Any]:
 
 
 def board(**changes: Any) -> dict[str, Any]:
-    mine, good, bad = row("MINE", "watchlist"), row("GOOD", "watchlist"), row("BAD", "sudden_drop")
+    mine, good, bad = row("MINE", "watchlist"), row("GOOD", "watchlist"), row("BAD", "fallen")
     return {
         "desk_style": "conviction",
         "as_of": datetime.now(tz=timezone.utc).date().isoformat(),
-        "sources": ["watchlist", "sudden_drop", "on_sale"],
-        "review_slots": {"watchlist": 5, "sudden_drop": 4, "on_sale": 2},
+        "sources": ["watchlist", "fallen"],
+        "review_slots": {"watchlist": 5, "fallen": 6},
         "market_state": "falling",
         "watchlist_status": [mine, good],
         "holdings_status": [row("OLD", "holding", setup=None)],
-        "screens": {"watchlist": [mine, good], "sudden_drop": [bad], "on_sale": []},
+        "screens": {"watchlist": [mine, good], "fallen": [bad]},
         "warnings": [],
         "note": "",
         **changes,
@@ -120,6 +140,7 @@ def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ACCOUNT["MINE"] = 250.0
     monkeypatch.setattr("trading.agents.conviction.live_positions", lambda s: dict(ACCOUNT))
     monkeypatch.setattr("trading.agents.conviction.own_shares", lambda s: {"MINE"})
+    market(tmp_path, "nervous")
     mem = MemoryStore(tmp_path / "memory")
 
     def run(models: Models, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -166,13 +187,158 @@ def test_it_buys_what_passed_and_nothing_else(desk) -> None:
     assert plan["thesis_breakers"] == ["the client leaves"]
 
 
-def test_a_price_that_is_not_low_enough_gets_half_the_size(desk) -> None:
+def test_the_size_is_the_rules_and_not_the_models(desk) -> None:
+    """No "half size": the bot proposes the full one and the owner scales it down."""
     run, _, _ = desk
-    good = row("GOOD", "watchlist", full_size=False, off_52w_high=-0.28)
-    snapshot = board(watchlist_status=[good], screens={"watchlist": [good]})
+    assert run(Models({"GOOD": 0.03}))["weights"] == {"GOOD": 0.10}
+
+
+def test_a_heavily_beaten_down_company_gets_twice_the_size(desk) -> None:
+    run, _, _ = desk
+    good = row("GOOD", "watchlist", off_52w_high=-0.55)
+    snapshot = board(watchlist_status=[good], screens={"watchlist": [good], "fallen": []})
+    models = Models({"GOOD": 0.20})
+    assert run(models, snapshot)["weights"] == {"GOOD": 0.20}
+    assert models.pm_payload["today_context"]["candidate_ladder"]["ranked"][0]["size"] == 0.20
+
+
+class TestWaitingMoney:
+    @pytest.fixture(autouse=True)
+    def fund(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("trading.agents.market_plan.fund_symbol", lambda: "QQQ")
+
+    def hold_the_fund(self, state: Path, weight: float) -> None:
+        ACCOUNT["QQQ"] = 580.0
+        (state / "agent_pm").mkdir(parents=True, exist_ok=True)
+        shares = 100_000 * weight / PRICES["QQQ"]
+        book = {"cash": 100_000 * (1 - weight), "holdings": {"QQQ": shares}, "history": []}
+        (state / "agent_pm" / "portfolio.json").write_text(json.dumps(book))
+
+    def test_in_a_normal_market_it_goes_into_the_fund(self, desk) -> None:
+        run, state, _ = desk
+        market(state, "calm")
+        result = run(Models({"GOOD": 0.10}))
+        assert result["weights"] == {"GOOD": 0.10, "QQQ": 0.90}
+        # The fund is the rule's: no plan, no review asked of the model, no pick scored.
+        assert set(load_book(state)) == {"GOOD"}
+        assert not any("QQQ" in issue for issue in result["reasoning_review"]["issues"])
+        digest = format_pm_digest(result)
+        assert "Market: 🟢 Normal" in digest and "Nasdaq 100 fund (QQQ)" in digest
+
+    def test_when_the_alarm_starts_the_fund_is_sold(
+        self, desk, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An empty target is a decision here, and the bridge must carry it out."""
+        # As on the live desk, where every basket waits for the owner's approval.
+        monkeypatch.setattr("trading.agents.pm_audit.reasoning_review_blocks", lambda: False)
+        run, state, _ = desk
+        self.hold_the_fund(state, 0.8)
+        result = run(Models({}))
+        assert result["weights"] == {} and result["all_cash"]
+        save_targets(state, {"etf:QQQ"})
+        signal = load_pm_signal(state, sleeve_pct=0.75)
+        assert signal.ok, signal.reason
+        assert signal.signal is not None and signal.signal.target_weights == {}
+        assert signal.exiting == {"etf:QQQ"}
+
+    def test_without_a_fresh_reading_nothing_about_it_changes(self, desk) -> None:
+        run, state, _ = desk
+        self.hold_the_fund(state, 0.6)
+        market(state, "calm", as_of="2026-01-05")
+        models = Models({"GOOD": 0.10})
+        result = run(models)
+        assert result["weights"] == {"QQQ": pytest.approx(0.6)}
+        assert "GOOD" not in models.checked  # nothing may be bought, so no model call for it
+
+    def test_a_failed_board_leaves_the_fund_alone(self, desk) -> None:
+        run, state, _ = desk
+        self.hold_the_fund(state, 0.6)
+        result = run(Models({}), unavailable_board("no SPY prices"))
+        assert result["weights"] == {"QQQ": pytest.approx(0.6)} and not result["all_cash"]
+
+    def test_his_own_shares_of_the_fund_are_not_the_desks(
+        self, desk, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, state, _ = desk
+        market(state, "calm")
+        monkeypatch.setattr("trading.agents.conviction.own_shares", lambda s: {"MINE", "QQQ"})
+        result = run(Models({"GOOD": 0.10}))
+        assert result["weights"] == {"GOOD": 0.10}
+        assert "your own holding" in format_pm_digest(result)
+
+    def test_a_cap_on_everything_comes_out_of_the_fund_first(self, desk) -> None:
+        run, state, _ = desk
+        market(state, "calm")
+        alert = {"last_alert_ts": datetime.now(tz=timezone.utc).isoformat(), "triggers": ["vix"]}
+        (state / "sentinel.json").write_text(json.dumps(alert))
+        result = run(Models({"GOOD": 0.10}))
+        assert result["weights"] == {"GOOD": 0.10, "QQQ": pytest.approx(0.60)}
+        # It keeps the fund from growing and never sells it.
+        self.hold_the_fund(state, 0.9)
+        result = run(Models({}))
+        assert result["weights"] == {"QQQ": pytest.approx(0.9)} and result["kept"] == ["QQQ"]
+
+    def test_an_unknown_fund_is_refused_out_loud(
+        self, desk, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        run, state, _ = desk
+        market(state, "calm")
+        monkeypatch.setattr("trading.agents.market_plan.fund_symbol", lambda: "XYZ")
+        result = run(Models({"GOOD": 0.10}))
+        assert result["weights"] == {"GOOD": 0.10}
+        assert "IDLE_FUND=XYZ is not one of the funds" in format_pm_digest(result)
+
+
+def test_it_works_with_what_the_account_really_holds(desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """He approved half of it. The other half is not proposed again."""
+    run, state, _ = desk
+    own(state)
+    monkeypatch.setattr("trading.agents.conviction.real_weights", lambda s, p: {"OLD": 0.04})
+    models = Models({"OLD": 0.08, "GOOD": 0.10})
+    result = run(models)
+    assert models.pm_payload["sim_portfolio"]["current_weights"] == {"OLD": 0.04}
+    assert result["weights"] == {"OLD": 0.04, "GOOD": 0.10} and result["kept"] == ["OLD"]
+
+
+def test_his_own_stocks_take_places(desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ "Around 8 max at any time": the account, not only what the desk bought."""
+    run, _, _ = desk
+    his = {f"HIS{i}" for i in range(7)} | {"MINE"}
+    ACCOUNT.update(dict.fromkeys(his, 10.0))
+    monkeypatch.setattr("trading.agents.conviction.own_shares", lambda s: his)
+    models = Models({"GOOD": 0.10})
+    result = run(models)
+    assert result["weights"] == {} and "GOOD" not in models.checked
+    assert "*Stocks with this plan:* 8 of 8 at most" in format_pm_digest(result)
+
+
+def test_a_solid_winner_gets_two_years_and_no_target(desk) -> None:
+    run, state, _ = desk
+    big = row("GOOD", "solid", kind="solid", setup="dip", off_52w_high=-0.12, rebound_power=1.1)
+    snapshot = board(screens={"solid": [big]}, sources=["solid"], review_slots={"solid": 3})
+    snapshot["watchlist_status"] = []
     result = run(Models({"GOOD": 0.10}), snapshot)
-    assert result["weights"] == {"GOOD": 0.05}
-    assert "10% cut to 5%" in format_pm_digest(result)
+    assert result["weights"] == {"GOOD": 0.10}
+    plan = load_book(state)["GOOD"]
+    assert plan["target_price"] is None and plan["review_by"] > str(
+        (datetime.now(tz=timezone.utc) + timedelta(days=700)).date()
+    )
+    assert "solid winner" in format_pm_digest(result)
+
+
+def test_proposals_he_turned_down_take_no_place(desk) -> None:
+    run, state, _ = desk
+    plan = {"opened_at": datetime.now(tz=timezone.utc).isoformat(), "target_price": 150.0}
+    save_book(state, {name: plan for name in ("NO1", "NO2", "NO3")})
+    assert run(Models({"GOOD": 0.10}))["weights"] == {"GOOD": 0.10}
+
+
+def test_with_the_fund_off_waiting_money_stays_in_cash(desk) -> None:
+    run, state, _ = desk
+    market(state, "calm")
+    result = run(Models({"GOOD": 0.10}))
+    assert result["weights"] == {"GOOD": 0.10}
+    assert "The fund is off" in format_pm_digest(result)
 
 
 def test_the_pm_reads_the_board_not_the_momentum_ranking(desk) -> None:
@@ -183,7 +349,12 @@ def test_the_pm_reads_the_board_not_the_momentum_ranking(desk) -> None:
     ladder = p["today_context"]["candidate_ladder"]
     assert [r["symbol"] for r in ladder["ranked"]] == ["GOOD", "BAD"]
     assert "MOMO" not in json.dumps(p["candidate_review_plan"])
-    assert p["allowed_universe_stocks_max_10pct"] == ["BAD", "GOOD"]
+    assert p["allowed_universe_stocks"] == ["BAD", "GOOD"]
+    assert p["market_plan"]["market"] == "nervous"
+    # MINE is the owner's own, and it is a rebound as well: one of eight, one of three.
+    places = p["market_plan"]["places"]
+    assert places["the_owners"] == ["MINE"] and places["free"] == 7
+    assert places["free_by_kind"] == {"solid": 3, "rebound": 2, "demand": 2}
     assert p["allowed_universe_etfs_max_25pct"] == []
     assert p["company_checks"]["GOOD"]["passes"] is True
     assert "not best in class" in p["company_checks"]["BAD"]["why"]

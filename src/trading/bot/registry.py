@@ -94,6 +94,7 @@ REGISTRY: tuple[Spec, ...] = (
         usage="/edge [why] [5|21|63|126|252]",
         example="/edge why 21",
     ),
+    Spec("/rule", "are the buying rules still working? picked against passed over"),
     Spec(
         "/exceptions",
         "review or approve a structured off-ladder research exception",
@@ -170,7 +171,7 @@ REGISTRY: tuple[Spec, ...] = (
         example="/news now",
     ),
     Spec("/risk", "market risk alarm, event odds and the levels that would change them"),
-    Spec("/board", "great companies that are cheap right now, your watchlist first"),
+    Spec("/board", "companies that are ready to buy by the rules, your watchlist first"),
     Spec(
         "/check",
         "have Claude check one company: best in class, partners, deals, why it's cheap",
