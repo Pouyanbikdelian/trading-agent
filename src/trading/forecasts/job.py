@@ -313,10 +313,12 @@ def run_daily(
         "errors": [],
     }
 
+    waited = 0.0
+
     def collect() -> None:
-        got = collect_batches(
-            state_dir, now=UtcClock().now() if wait_s else now, client=batch_client
-        )
+        # The run's own clock plus the time spent waiting. Reading the wall
+        # clock here made a test with a fixed date fail from 30 hours after it.
+        got = collect_batches(state_dir, now=now + timedelta(seconds=waited), client=batch_client)
         status["llm_written"] += got["written"]
         status["llm_pending_batches"] = got["still_pending"]
         status["errors"].extend(got["errors"])
@@ -403,7 +405,6 @@ def run_daily(
                     status["errors"].append(
                         f"LLM request failed: {type(exc).__name__}: {str(exc)[:160]}"
                     )
-        waited = 0.0
         while wait_s and store.batches(state_dir, state="pending") and waited < wait_s:
             sleep(30.0)
             waited += 30.0

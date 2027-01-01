@@ -77,7 +77,10 @@ def _lesson_snapshot(mem: MemoryStore, lesson_id: str) -> dict[str, str] | None:
 
 
 class WatchlistStore:
-    """Effective dashboard-only watchlist: static config plus operator overrides.
+    """The operator's watchlist: static config plus operator overrides.
+
+    Read by the dashboard and, since 2027-01-01, by the conviction desk
+    (agents/conviction.py), which looks at these companies before any other.
 
     ``config/watchlist.yaml`` remains a versioned, read-only baseline inside
     the bot container.  Telegram changes live in the shared state volume as

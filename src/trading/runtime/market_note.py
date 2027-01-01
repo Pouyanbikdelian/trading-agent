@@ -137,6 +137,15 @@ def build_note(
     day = now.astimezone(ZoneInfo("America/New_York"))
     lines = [f"📊 *Market risk — {day:%a %d %b}* · {icon} {word}"]
 
+    # The one alarm that was tested (runtime/market_signal.py), so that this
+    # note can never read "Calm" while that one is on without saying so.
+    from trading.runtime.market_signal import load as load_alarm
+
+    alarm = load_alarm(state_dir)
+    if alarm:
+        state = f"🔴 risk ahead since {alarm['since']}" if alarm["risk"] else "off"
+        lines.append(f"*Tested risk alarm* · {state} (close of {alarm['as_of']}, `/risk`)")
+
     if temperature and temperature.get("label"):
         t = temperature.get("temperature")
         dist = temperature.get("spy_vs_200d")

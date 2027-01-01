@@ -68,7 +68,7 @@ HELP_TEXT = (
     "/positions · /balances — holdings and cash\n"
     "/orders · /pending — recent and working orders\n"
     "/report — written summary of the book and the news\n\n"
-    "*Cycle* (every 2nd Friday, or whenever you ask)\n"
+    "*Cycle* (whenever you ask)\n"
     "/cycle — run one now; the PM decides first if needed\n"
     "/proposal — the basket waiting for you\n"
     "/approve — send it · `/approve 80` scales it to 80%\n"
@@ -85,10 +85,15 @@ HELP_TEXT = (
     "/why SYM — why we bought, sold or held it\n"
     "/mandates — your standing instructions (type one to add it)\n"
     "/lessons · /lesson — what the desk has learned\n"
-    "/memory — agent scorecard · /edge — do picks beat the names passed on?\n"
+    "/memory — which agents beat the S&P · /edge — do picks beat the names passed on?\n"
     "/exceptions — off-ladder ideas waiting for your call\n"
-    "/watchlist — the dashboard watchlist\n\n"
-    "*Market*\n"
+    "/watchlist — the companies every agent looks at first\n\n"
+    "*Find a great company at a low price*\n"
+    "/board — what is cheap right now, your watchlist first\n"
+    "/check SYM — Claude checks one company: leader, partners, deals, why it's cheap\n\n"
+    "*Market* (free)\n"
+    "/news — what's new on your holdings · `/news now` scans\n"
+    "/risk — the risk alarm, betting odds on big events, and the levels to watch\n"
     "/events — macro & geopolitical headlines, 24h · `detail` expands · `now` scans\n"
     "/regime — regime and SPY/VIX readings\n"
     "/signal — the candidate ladder right now\n"
@@ -575,10 +580,10 @@ def _desk_reply(result: ChangeResult) -> str:
 
 
 def _cmd_watchlist(args: list[str]) -> str:
-    """Show or stage a dashboard-watchlist addition/removal.
+    """Show or stage a watchlist addition/removal.
 
-    This deliberately does not touch a tradable universe, current holdings,
-    target weights, or broker state.
+    This does not touch current holdings, target weights, or broker state. On
+    a conviction desk it does decide which companies are looked at first.
     """
     try:
         store = _desk_store()
@@ -587,7 +592,8 @@ def _cmd_watchlist(args: list[str]) -> str:
             if not symbols:
                 return PlainReply("Operator watchlist is empty. Use /watchlist add NVDA.")
             return PlainReply(
-                "Operator watchlist (dashboard/research only — no trading action):\n"
+                "Your watchlist. The agents look here first; nothing is bought without your "
+                "approval:\n"
                 + "\n".join(f"{i}. {symbol}" for i, symbol in enumerate(symbols, start=1))
             )
         action = args[0].lower()
@@ -766,14 +772,15 @@ def _cmd_memory() -> str:
         f"lessons `{s['lessons']}` | dossiers `{s['dossiers']}`",
         f"  predictions `{s['predictions']}` | sources tracked `{s['sources']}`",
     ]
-    cal = mem.calibration()
-    if cal:
-        lines.append("")
-        lines.append("*Agent calibration* (graded, hit rate, Brier):")
-        for c in cal[:6]:
-            lines.append(
-                f"  `{c['agent']:<10}` n={c['n']}  hit {c['hit_rate']:.0%}  brier {c['brier']:.2f}"
-            )
+    from trading.agents.committee import active_agents
+    from trading.memory.scorecard import agent_scorecard, format_scorecard
+
+    try:
+        card = agent_scorecard(mem, settings.data_dir)
+    except Exception as e:
+        logger.exception("agent scorecard failed")
+        card = {"ok": False, "reason": f"{type(e).__name__}", "agents": []}
+    lines += ["", *format_scorecard(card, active=active_agents())]
     trust = mem.trust_table(min_graded=2)
     if trust:
         lines.append("")
@@ -793,6 +800,7 @@ def _cmd_memory() -> str:
 # Below this many graded names on a side, a spread is an anecdote and
 # gets shown with a warning rather than as a result.
 _EDGE_MIN_N = 20
+_EDGE_USAGE = "usage: `/edge [why] [5|21|63|126|252]` — the forward window in days"
 
 
 def _cmd_edge(args: list[str]) -> str:
@@ -816,9 +824,9 @@ def _cmd_edge(args: list[str]) -> str:
         try:
             leg = int(args[0])
         except ValueError:
-            return "usage: `/edge [why] [5|21|63]` — the forward window in days"
-    if leg not in (5, 21, 63):
-        return "usage: `/edge [why] [5|21|63]` — the forward window in days"
+            return _EDGE_USAGE
+    if leg not in (5, 21, 63, 126, 252):
+        return _EDGE_USAGE
 
     if want_why:
         return _cmd_edge_why(leg)
@@ -982,6 +990,46 @@ def _cmd_committee() -> str:
     return (
         "\U0001f3db Committee convening — fresh debate underway.\n"
         "_Summary lands here in ~2 minutes; `/detail` for the full transcript._"
+    )
+
+
+def _cmd_news(args: list[str]) -> str:
+    """``/news``: what was found in two days; ``/news now`` scans again. Free."""
+    from trading.runtime.holdings_news import FLAG_FILENAME, format_recent
+
+    if args and args[0].lower() == "now":
+        (settings.state_dir / FLAG_FILENAME).write_text(datetime.now(tz=timezone.utc).isoformat())
+        return "📰 Reading the feeds for your holdings. The message lands here in a minute."
+    return format_recent(settings.state_dir)
+
+
+def _cmd_risk() -> str:
+    """``/risk``: the tested market alarm and the event odds, from disk."""
+    from trading.runtime import event_odds, market_signal
+
+    market = market_signal.format_state(market_signal.load(settings.state_dir))
+    return "\n".join([*market, "", *event_odds.format_state(settings.state_dir)])
+
+
+def _cmd_board() -> str:
+    """``/board``: today's conviction board, from disk."""
+    from trading.agents.conviction import load_board
+    from trading.runtime.conviction_scan import format_board
+
+    return format_board(load_board(settings.state_dir))
+
+
+def _cmd_check(args: list[str]) -> str:
+    """``/check SYM``: ask the runner for a company check (two Claude calls)."""
+    symbol = args[0].strip().lstrip("$").upper() if args else ""
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
+        return registry.usage_for("/check")
+    (settings.state_dir / f"company_check_{symbol}.flag").write_text(
+        datetime.now(tz=timezone.utc).isoformat()
+    )
+    return (
+        f"🔎 Checking `{symbol}`: is it best in class, who are its partners, which deals are "
+        "real, and why is it cheap. Two Claude calls, a few minutes."
     )
 
 
@@ -1659,6 +1707,8 @@ def _next_cycle_line() -> str | None:
         from trading.runner.cadence import cadence_from, gate
 
         every, anchor = cadence_from(settings)
+        if every == 0:
+            return "only when you ask (/cycle)"
         trig = gate(
             CronTrigger.from_crontab(cron, timezone=tz), every_weeks=every, anchor=anchor, tz=tz
         )
@@ -2919,6 +2969,15 @@ def _cycle_now_reply() -> str:
             "lower risk, you get a reduce-only basket to `/approve` or `/reject`; otherwise "
             "it lands as a read-only review._"
         )
+    from trading.agents.conviction import enabled as conviction_style
+
+    if conviction_style():
+        return (
+            "🔄 Cycle requested. If the last decision is too old, the agents debate, then Claude "
+            f"checks up to {settings.company_check_max} companies (the desk's holdings and your "
+            "watchlist first; a check from the last two weeks is reused), and then the PM "
+            "decides. Nothing trades until you approve the basket. Give it 10 to 20 minutes."
+        )
     return (
         "🔄 Cycle requested. The runner refreshes the PM if its decision is too old. "
         "If an executable basket passes the checks, it comes to you for approval; "
@@ -3952,13 +4011,24 @@ async def _dispatch(text: str, *, replied_to: str | None = None) -> str | None:
         return _cmd_exceptions(args)
     if cmd == "/detail":
         return _cmd_detail()
+    if cmd == "/news":
+        return _cmd_news(args)
+    if cmd == "/risk":
+        return _cmd_risk()
+    if cmd == "/board":
+        return _cmd_board()
+    if cmd == "/check":
+        return _cmd_check(args)
     if cmd == "/events":
         return _cmd_events(args)
     if cmd == "/runs":
         return _cmd_llm_runs()
     if cmd == "/sleeve":
+        from trading.agents.conviction import enabled as conviction_style
         from trading.portfolio.regime_sleeve import format_note, read_state
 
+        if conviction_style():
+            return "The regime ETF sleeve is off: this desk buys companies (`DESK_STYLE`)."
         return format_note(read_state(settings.state_dir))
     if cmd == "/committee":
         # With a symbol argument: copilot history view (read-only).

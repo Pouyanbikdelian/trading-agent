@@ -42,6 +42,7 @@ class Headline:
     url: str
     published: datetime
     matched_symbols: list[str] = field(default_factory=list)
+    summary: str = ""
 
 
 def fetch_news_for_symbols(
@@ -125,9 +126,11 @@ def _parse_yf_news_item(raw: dict[str, Any], *, sym: str) -> Headline | None:
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
 
+    # Yahoo sends an explicit null for a link it does not have, so ``get``
+    # with a default is not enough.
     url = (
-        content.get("clickThroughUrl", {}).get("url")
-        or content.get("canonicalUrl", {}).get("url")
+        (content.get("clickThroughUrl") or {}).get("url")
+        or (content.get("canonicalUrl") or {}).get("url")
         or raw.get("link")
         or ""
     )
@@ -147,6 +150,7 @@ def _parse_yf_news_item(raw: dict[str, Any], *, sym: str) -> Headline | None:
         url=str(url),
         published=ts,
         matched_symbols=[sym],
+        summary=str(content.get("summary") or content.get("description") or "").strip(),
     )
 
 

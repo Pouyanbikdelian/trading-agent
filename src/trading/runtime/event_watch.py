@@ -53,6 +53,9 @@ MAX_PER_QUERY = 8
 SEEN_TTL_HOURS = 72.0
 ALERT_MEMORY_HOURS = 48.0
 MAX_CANDIDATES_TO_LLM = 40
+#: Stories printed on the approval card. The owner often reads only these and
+#: never taps Run (2027-01-01), so they are worth more than the old three.
+CARD_STORIES = 9
 
 LlmFn = Callable[[str, str], dict[str, Any]]
 FetchFn = Callable[[], list[dict[str, str]]]
@@ -278,6 +281,7 @@ def cluster(items: list[dict[str, Any]], threshold: float = 0.45) -> list[dict[s
                     "topic": it.get("topic", ""),
                     "score": it["score"],
                     "published": it.get("published", ""),
+                    "url": it.get("url", ""),
                     "sources": {it.get("source") or "?"},
                     "titles": [it["title"]],
                     "_toks": set(toks),
@@ -316,6 +320,7 @@ def _fetch_query(topic: str, query: str) -> list[dict[str, str]]:
                 "title": title[:220],
                 "source": source[:60],
                 "published": (item.findtext("pubDate") or "")[:40],
+                "url": (item.findtext("link") or "").strip(),
             }
         )
         if len(out) >= MAX_PER_QUERY:
@@ -383,6 +388,7 @@ def _park(
                 "topic": c.get("topic", ""),
                 "score": c["score"],
                 "published": c.get("published", ""),
+                "url": c.get("url", ""),
                 "sources": sorted(c["sources"]),
                 "titles": list(c["titles"])[:6],
             }
@@ -517,6 +523,7 @@ def run_event_watch(
                 "needs_approval": ask,
                 "awaiting": len(awaiting),
                 "awaiting_top": [a["title"] for a in awaiting[:3]],
+                "awaiting_detail": awaiting[:CARD_STORIES],
             }
         )
         clusters = []
@@ -684,6 +691,47 @@ def format_event_alert(
             "without your approval._"
         )
     return "\n".join(lines).rstrip()
+
+
+#: topic -> (what it is, what it usually moves)
+_TOPICS: dict[str, tuple[str, str]] = {
+    "fed": ("Fed", "everything, growth stocks most"),
+    "us_data": ("US data", "rates and the whole market"),
+    "global_cb": ("Other central banks", "currencies and bonds"),
+    "war": ("Conflict", "oil, defence, airlines"),
+    "middle_east": ("Middle East", "oil, shipping, defence"),
+    "china_taiwan": ("China and Taiwan", "chips above all"),
+    "russia_nato": ("Russia and NATO", "gas, defence, Europe"),
+    "trade": ("Trade", "chips, cars, retailers"),
+    "energy_supply": ("Energy supply", "oil and gas, airlines, chemicals"),
+    "fiscal": ("US budget", "bonds first, then stocks"),
+    "fin_stress": ("Financial stress", "banks, then everything"),
+    "market_shock": ("Market", "everything"),
+    "cyber_infra": ("Cyber", "security software, utilities"),
+}
+
+
+def format_awaiting(result: dict[str, Any]) -> str:
+    """The free part of the approval card: what was found, by topic."""
+    stories = result.get("awaiting_detail") or []
+    lines = [f"{result.get('awaiting', 0)} new headlines passed the free screen. The biggest:"]
+    by_topic: dict[str, list[dict[str, Any]]] = {}
+    for story in stories:
+        by_topic.setdefault(story.get("topic") or "", []).append(story)
+    for topic, rows in by_topic.items():
+        name, moves = _TOPICS.get(topic, ("Other", ""))
+        lines += ["", f"*{name}*" + (f" · usually moves {moves}" if moves else "")]
+        for row in rows:
+            title = _md(row["title"][:160].replace("[", "(").replace("]", ")"))
+            url = str(row.get("url") or "")
+            if url.startswith("http"):
+                title = f"[{title}]({url.replace(')', '%29')})"
+            outlets = [s for s in row.get("sources") or [] if s != "?"]
+            who = outlets[0] if outlets else "one outlet"
+            more = f" +{len(outlets) - 1}" if len(outlets) > 1 else ""
+            lines.append(f"• {title} _({_md(who)}{more})_")
+    lines += ["", "Run has Claude rank them, drop the repeats and say what each means for you."]
+    return "\n".join(lines)
 
 
 _DOT = {5: "🔴", 4: "🟠", 3: "🟡"}

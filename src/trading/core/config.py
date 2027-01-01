@@ -174,6 +174,20 @@ class Settings(BaseSettings):
     # benchmark-only — signals, shadow ledger and dashboard all still
     # compute, but every weight is zero so it can never reach an order.
     strategy_sleeve_pct: float = Field(default=1.0, alias="STRATEGY_SLEEVE_PCT", ge=0.0, le=1.0)
+    # How the desk picks stocks (agents/conviction.py).
+    #   conviction  best-in-class companies at a genuinely low price, watchlist
+    #               first, held for about a year; every new name needs a passed
+    #               company check. The regime ETF sleeve is off in this style.
+    #   classic     the momentum ladder + idea board + 8-voice committee.
+    # Operator's call, 2027-01-01. Either way nothing trades without approval.
+    desk_style: Literal["conviction", "classic"] = Field(default="conviction", alias="DESK_STYLE")
+    # Most companies one PM run may put through the company check (two model
+    # calls each; results are reused for 14 days). 0 switches the check off,
+    # which also means no new name can be bought in conviction style.
+    company_check_max: int = Field(default=10, alias="COMPANY_CHECK_MAX", ge=0, le=25)
+    # Comma-separated committee voices to run, overriding the style's roster
+    # (agents/committee.py). Empty = the roster for DESK_STYLE.
+    agents_active: str = Field(default="", alias="AGENTS_ACTIVE")
     # Fraction of the managed account the regime-switch ETF allocator directs
     # (strategies/regime_switch.py; portfolio/regime_sleeve.py). Independent
     # of the other two knobs, like they are of each other. 0.0 = off: deploying
@@ -188,7 +202,8 @@ class Settings(BaseSettings):
     # Scheduled cycle cadence on top of CRON (runner/cadence.py). 2 = every
     # second matching Friday; the anchor is any date in a week that has a
     # cycle. Manual /cycle runs are unaffected and do not move the schedule.
-    cycle_every_weeks: int = Field(default=1, alias="CYCLE_EVERY_WEEKS", ge=1, le=8)
+    # 0 = no scheduled cycles, PM runs or debates; only when the operator asks.
+    cycle_every_weeks: int = Field(default=1, alias="CYCLE_EVERY_WEEKS", ge=0, le=8)
     cycle_anchor_date: date | None = Field(default=None, alias="CYCLE_ANCHOR_DATE")
     # How stale a PM decision may be and still be executed. The PM is
     # normally scheduled shortly ahead of the cycle; anything approaching

@@ -552,6 +552,60 @@ def test_pm_candidate_prep_refreshes_week_old_prices_before_publishing(
     assert not (tmp_state / cycle.APPROVAL_PENDING_FILE).exists()
 
 
+def test_conviction_desk_gives_the_pm_a_board_and_leaves_the_ranking_alone(
+    pm_prep_cycle, primed_cache, tmp_state, monkeypatch
+) -> None:
+    """SPY and the watchlist are priced beside the universe, never inside it."""
+    from trading.agents.conviction import load_board
+    from trading.core import config as config_module
+    from trading.selection.screens import Fundamentals
+
+    cycle, _ = pm_prep_cycle
+    today = pd.Timestamp.now(tz="UTC").normalize()
+    monkeypatch.setattr(cycle, "_clock", lambda: today.to_pydatetime())
+    monkeypatch.setattr(
+        config_module,
+        "settings",
+        config_module.settings.model_copy(update={"desk_style": "conviction"}),
+    )
+    monkeypatch.setattr("trading.agents.conviction.watchlist_symbols", lambda s: ["WATCH"])
+    monkeypatch.setattr(
+        "trading.data.fundamentals_source.ensure_fundamentals",
+        lambda path, symbols: {s: Fundamentals(symbol=s, name=s) for s in symbols},
+    )
+    for symbol in ("TEST_A", "TEST_B"):
+        ins = Instrument(symbol=symbol, asset_class=AssetClass.EQUITY)
+        frame = primed_cache.read(ins, "1D")
+        frame.index = pd.date_range(end=today, periods=len(frame), freq="1D", name="ts")
+        primed_cache.write(ins, "1D", frame)
+    days = pd.date_range(end=today, periods=450, freq="1D", name="ts")
+    prices = {"WATCH": np.r_[np.full(440, 100.0), np.full(10, 60.0)], "SPY": np.full(450, 500.0)}
+
+    class _Source:
+        name = "synthetic"
+
+        def get_bars(self, instrument, start, end, freq):
+            if instrument.symbol not in prices:
+                return pd.DataFrame()
+            columns = ("open", "high", "low", "close", "adj_close")
+            bars = dict.fromkeys(columns, prices[instrument.symbol]) | {"volume": 1e6}
+            frame = pd.DataFrame(bars, index=days)
+            return frame.loc[(frame.index >= start) & (frame.index <= end)]
+
+    monkeypatch.setattr(cycle, "source_factory", lambda _ins: _Source())
+
+    result = cycle.refresh_candidate_snapshot_for_pm()
+
+    assert result.ok and result.snapshot is not None, result.reason
+    board = result.snapshot["conviction_board"]
+    assert [r["symbol"] for r in board["screens"]["watchlist"]] == ["WATCH"]
+    assert board["screens"]["watchlist"][0]["setup"] == "sudden_drop"
+    assert {r["symbol"] for r in result.snapshot["ranked"]} <= {"TEST_A", "TEST_B"}
+    assert "idea_board" not in result.snapshot
+    saved = load_board(tmp_state)
+    assert saved is not None and saved["as_of"] == str(today.date())
+
+
 @pytest.mark.parametrize("age_days", [7, None])
 def test_pm_candidate_prep_preserves_snapshot_when_freshness_unverified(
     pm_prep_cycle, tmp_state, monkeypatch, age_days

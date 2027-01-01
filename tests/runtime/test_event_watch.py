@@ -261,3 +261,19 @@ def test_gated_noise_neither_asks_nor_parks(tmp_path: Path) -> None:
         tmp_path, fetch=lambda: NOISE, llm=_boom, holdings=[], now=DAY, llm_allowed=False
     )
     assert not r.get("needs_approval") and r.get("awaiting", 0) == 0
+
+
+def test_the_approval_card_is_worth_reading_on_its_own(tmp_path: Path) -> None:
+    """The owner reads the free headlines and often never taps Run (2027-01-01)."""
+    from trading.runtime.event_watch import format_awaiting
+
+    rows = [{**r, "url": "https://example.com/a(1)"} for r in STRIKE]
+    r = run_event_watch(
+        tmp_path, fetch=lambda: rows, llm=_boom, holdings=[], now=DAY, llm_allowed=False
+    )
+    text = format_awaiting(r)
+    assert "1 new headlines passed the free screen" in text
+    assert "usually moves" in text
+    assert "](https://example.com/a(1%29)" in text
+    assert " +1)" in text or " +2)" in text or " +3)" in text
+    assert len(text) < 3_500

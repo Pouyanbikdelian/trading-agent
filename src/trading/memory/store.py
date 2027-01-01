@@ -175,7 +175,11 @@ CREATE TABLE IF NOT EXISTS shadow (
     bench5       REAL,
     bench21      REAL,
     bench63      REAL,
-    graded_ts    REAL                    -- set once the 63d leg lands
+    graded_ts    REAL,                   -- set once the 63d leg lands
+    r126         REAL,
+    bench126     REAL,
+    r252         REAL,
+    bench252     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_ts ON shadow(ts);
 CREATE INDEX IF NOT EXISTS idx_shadow_symbol ON shadow(symbol);
@@ -439,6 +443,10 @@ class MemoryStore:
             ("lessons", "last_reviewed_ts", "REAL"),
             ("lessons", "validation_since_ts", "REAL"),
             ("shadow", "snapshot", "TEXT NOT NULL DEFAULT '{}'"),
+            ("shadow", "r126", "REAL"),
+            ("shadow", "bench126", "REAL"),
+            ("shadow", "r252", "REAL"),
+            ("shadow", "bench252", "REAL"),
         ):
             with contextlib.suppress(sqlite3.OperationalError):  # already present
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
@@ -1956,11 +1964,17 @@ class MemoryStore:
         return sid
 
     # The legs a shadow row is graded at, and the column pair each fills.
+    # Calendar days. The two long ones came with the conviction desk, which
+    # holds for about a year (2027-01-01).
     SHADOW_LEGS: tuple[tuple[int, str, str], ...] = (
         (5, "r5", "bench5"),
         (21, "r21", "bench21"),
         (63, "r63", "bench63"),
+        (126, "r126", "bench126"),
+        (252, "r252", "bench252"),
     )
+    #: The leg that marks a row as graded; the long legs fill in later.
+    GRADED_LEG = 63
 
     def ungraded_shadow(self, leg_days: int, asof: datetime | None = None) -> list[sqlite3.Row]:
         """Rows old enough for ``leg_days`` whose leg is still empty.
@@ -1982,7 +1996,7 @@ class MemoryStore:
         """Fill one forward-return leg. ``bench`` is the benchmark over the
         identical window — a return without it is not a result."""
         col, bcol = {d: (c, b) for d, c, b in self.SHADOW_LEGS}[leg_days]
-        graded = ", graded_ts = ?" if leg_days == self.SHADOW_LEGS[-1][0] else ""
+        graded = ", graded_ts = ?" if leg_days == self.GRADED_LEG else ""
         params: list[Any] = [ret, bench]
         if graded:
             params.append(_now())

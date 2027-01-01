@@ -57,8 +57,8 @@ OPEN = ("pending", "approved", "running")
 #: Job id -> what the operator sees on the approval card.
 JOB_LABELS: dict[str, str] = {
     "cycle": "Scheduled trading cycle (refreshes the PM decision first if it is stale)",
-    "agent_committee": "Scheduled committee debate (8 voices, Opus)",
-    "agent_pm": "Scheduled Agent PM decision (Opus)",
+    "agent_committee": "Scheduled committee debate (Opus)",
+    "agent_pm": "Scheduled Agent PM decision, with its company checks (Opus)",
     "historian": "Weekly Learning Curator pass (Opus)",
     "forecast_shadow": "Daily shadow forecasts (Sonnet, batch)",
     "sentinel": "Sentinel severity judgment on a tripped wire (Opus)",
@@ -104,6 +104,11 @@ class Request:
     def from_dict(cls, d: dict[str, Any]) -> Request:
         fields = cls.__dataclass_fields__
         return cls(**{k: v for k, v in d.items() if k in fields})
+
+
+def _whole_lines(text: str, limit: int = 6_000) -> str:
+    """Cut between lines: half a link breaks the formatting of the whole card."""
+    return text if len(text) <= limit else text[:limit].rsplit("\n", 1)[0]
 
 
 def _now() -> datetime:
@@ -184,7 +189,7 @@ def request(
             id=uuid.uuid4().hex[:10],
             job=job,
             label=JOB_LABELS.get(job, job),
-            detail=detail[:1500],
+            detail=_whole_lines(detail),
             created_at=now.isoformat(),
             expires_at=(now + timedelta(minutes=ttl_min or ttl_minutes())).isoformat(),
         )

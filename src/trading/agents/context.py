@@ -349,7 +349,20 @@ def build_context(
     # runtime parameter overrides and price frame behind it.  The cache
     # rebuild below is retained only as a degraded fallback for a runner
     # that has not completed its first cycle yet.
-    if include_candidate_ladder:
+    from trading.agents import conviction
+
+    if include_candidate_ladder and conviction.enabled():
+        # Conviction style: the evening scan's board, not the momentum ranks.
+        board = conviction.load_board(state_dir)
+        if board:
+            ctx["candidate_ladder"] = conviction.ladder_from_board(
+                board, list(conviction.board_rows(board))
+            )
+        else:
+            ctx.setdefault("_data_gaps", []).append(
+                "conviction board: not built yet, so there are no screened companies to discuss"
+            )
+    elif include_candidate_ladder:
         try:
             from trading.agents.candidates import (
                 build_candidate_ladder,

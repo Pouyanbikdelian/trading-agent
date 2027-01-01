@@ -503,6 +503,30 @@ Audit of every limit on what one agent hands another, and the fixes:
 - Watchdogs: the committee's liveness and `last_committee.json` limits
   scale with `CYCLE_EVERY_WEEKS`, like the PM's.
 
+## 22. The conviction desk, on request (2027-01-01)
+
+What it is and what was tested: [CONVICTION_DESK.md](CONVICTION_DESK.md).
+
+`.env` lines on the VPS (a value there wins over every default):
+
+```bash
+CYCLE_EVERY_WEEKS=0               # no scheduled cycle, PM run or debate
+DESK_STYLE=conviction             # classic = the old desk, unchanged
+GUARD_CONVICTION=alert            # optional, Yan's decision: trailing stops warn, not sell
+SEC_USER_AGENT=                   # optional: a name and email you choose, for SEC filings
+```
+
+- Check that `AGENT_PM_SLEEVE_PCT` is above 0 and `STRATEGY_SLEEVE_PCT=0`, or the
+  momentum book trades next to this one.
+- Within a few minutes of the start, `/risk` and `/board` have their first reading. If the
+  risk alarm is on, a message says so at once.
+- See it work: `/news now`, `/risk`, `/board`, then `/check NVDA` (two model calls).
+- The event odds come from gamma-api.polymarket.com. If the VPS can't reach it, `/risk`
+  says so; nothing else depends on it.
+- The shadow ledger gains four columns on first start (126 and 252 days). Old rows stay.
+- Roll back: `DESK_STYLE=classic` and the old `CYCLE_EVERY_WEEKS`, then recreate
+  `trader-live bot dashboard`.
+
 ## Troubleshooting
 
 | Symptom                              | Likely cause                              | Action                                                          |

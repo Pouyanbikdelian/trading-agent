@@ -76,3 +76,16 @@ def test_the_note_remembers_its_signals_for_tomorrow(tmp_path: Path) -> None:
     first = market_note.compose_and_remember(tmp_path, now=NOW)
     second = market_note.compose_and_remember(tmp_path, now=NOW)
     assert "🆕" in first and "🆕" not in second
+
+
+def test_the_note_carries_the_tested_alarm(tmp_path: Path) -> None:
+    """The daily note must not read "calm" while the tested alarm is on."""
+    from trading.runtime.market_note import build_note
+
+    text, _ = build_note(tmp_path)
+    assert "Tested risk alarm" not in text
+    (tmp_path / "market_signal.json").write_text(
+        '{"risk": true, "since": "2026-11-23", "as_of": "2026-12-31"}'
+    )
+    text, _ = build_note(tmp_path)
+    assert "🔴 risk ahead since 2026-11-23" in text

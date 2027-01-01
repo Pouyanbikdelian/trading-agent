@@ -389,6 +389,35 @@ class TestThePMCanExitWhatItBought:
 
         assert out.target_weights["etf:GLD"] == 0.0
 
+    def test_shares_the_owner_bought_himself_are_not_an_exit(self, cycle, monkeypatch) -> None:
+        """The desk once held NVDA and sold it. The NVDA there now is his."""
+        patch_strategy_sleeve(monkeypatch, 0.0)
+        monkeypatch.setattr("trading.runner.cycle._owners_shares", lambda state: {"NVDA"})
+        result = make_result({"equity:GEN": 0.10}, sleeve=0.11)
+        result = result.__class__(
+            **{**result.__dict__, "exiting": {"equity:NVDA", "equity:BAX"}},
+        )
+        patch_bridge(monkeypatch, result)
+
+        out = cycle._merge_pm_signal(
+            strategy_signal(**{"equity:AAPL": 1.0}),
+            instruments_by_key={f"equity:{s}": object() for s in ("NVDA", "BAX", "GEN")},
+            ts=NOW,
+        )
+
+        assert "equity:NVDA" not in out.target_weights
+        assert out.target_weights["equity:BAX"] == 0.0
+
+    def test_ownership_is_only_asked_on_a_conviction_desk(self, tmp_path, monkeypatch) -> None:
+        from trading.core import config
+        from trading.runner.cycle import _owners_shares
+
+        monkeypatch.setattr("trading.agents.conviction.own_shares", lambda state: {"NVDA"})
+        assert _owners_shares(tmp_path) == set()
+        conviction = config.settings.model_copy(update={"desk_style": "conviction"})
+        monkeypatch.setattr(config, "settings", conviction)
+        assert _owners_shares(tmp_path) == {"NVDA"}
+
     def test_an_unpriceable_exit_is_reported_not_silently_skipped(self, cycle, monkeypatch) -> None:
         patch_strategy_sleeve(monkeypatch, 0.0)
         result = make_result({"equity:NVDA": 0.10}, sleeve=0.11)

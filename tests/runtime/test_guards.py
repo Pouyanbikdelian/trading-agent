@@ -204,3 +204,34 @@ def test_ratchet_ignores_nonsense_knobs(tmp_path: Path, monkeypatch) -> None:
         check_guards(d, d, positions=[_pos("XYZ")], prices={"XYZ": 150.0}, equity=None, now=NOW)
         r = check_guards(d, d, positions=[_pos("XYZ")], prices={"XYZ": 144.0}, equity=None, now=NOW)
         assert r["exits"] == [], (floor, tighten)
+
+
+def test_a_conviction_holding_can_warn_instead_of_sell(tmp_path: Path, monkeypatch) -> None:
+    """GUARD_CONVICTION=alert: the owner's choice, never the default."""
+    from trading.agents.conviction import save_book
+    from trading.runtime.guards import alert_only_names
+
+    save_book(tmp_path, {"GEN": {"opened_at": NOW.isoformat()}})
+    monkeypatch.delenv("GUARD_CONVICTION", raising=False)
+    assert alert_only_names(tmp_path) == set()
+    monkeypatch.setenv("GUARD_CONVICTION", "alert")
+    assert alert_only_names(tmp_path) == {"GEN"}
+
+    def pass_(px: float, *, days: float = 0) -> dict:
+        return check_guards(
+            tmp_path,
+            tmp_path,
+            positions=[_pos("GEN"), _pos("MU")],
+            prices={"GEN": px, "MU": px},
+            equity=None,
+            alert_only=alert_only_names(tmp_path),
+            now=NOW + timedelta(days=days),
+        )
+
+    pass_(100.0)
+    fell = pass_(60.0)
+    assert [e["symbol"] for e in fell["exits"]] == ["MU"]
+    assert any("GEN reached its trailing stop" in a for a in fell["alerts"])
+    # Told once a week, not every five minutes.
+    assert not any("GEN" in a for a in pass_(60.0, days=1)["alerts"])
+    assert any("GEN" in a for a in pass_(60.0, days=8)["alerts"])

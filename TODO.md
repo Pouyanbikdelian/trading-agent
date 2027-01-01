@@ -354,6 +354,26 @@ Items 1-2 are built; the rest are specced and independently abandonable.
       Without this there is no feedback loop on his own calls — the one
       participant in the system currently exempt from calibration.
 
+## Phase 14 — Conviction desk on request (2027-01-01)
+
+Yan's call: best-in-class companies at a low price, held for about a year, his
+watchlist first, no scheduled cycles. Design, tests and failed ideas are in
+[docs/CONVICTION_DESK.md](docs/CONVICTION_DESK.md).
+
+- [x] Conviction board, company check (analyst, skeptic, verdict in code), PM
+      charter and sell rules, three-voice roster, `DESK_STYLE=classic` to go back
+- [x] Fair agent scorecard against SPY, recent calls and similar markets first
+- [x] On request only (`CYCLE_EVERY_WEEKS=0`) with free alerts: risk ahead, all
+      clear, panic, a great company that fell, event odds, holdings news
+- [ ] Deployed and seen working on the VPS
+- [ ] Yan decides: trailing stops on conviction names warn instead of sell
+- [ ] Does the company check earn its two calls? `/edge 126`, first answer in
+      July 2027
+- [ ] Re-run `scripts/conviction_study.py` with prices and filed accounts for all
+      companies that left the index (16 are in, with quality judged from memory)
+- [ ] Insider buying (SEC Form 4) as evidence in the company check
+- [ ] Dashboard: show the fair scorecard instead of the Brier table
+
 ## Phase 12 — HedgeAgents-inspired upgrades (backlog, added 2026-07-11)
 
 Full specs in **docs/HEDGEAGENTS_BACKLOG.md**. Advisory-layer only, never

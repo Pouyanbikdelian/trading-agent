@@ -323,6 +323,31 @@ def _add_reference_targets(
         starts[sym] = min(starts.get(sym, start), start)
 
 
+def _add_conviction_targets(
+    symbols: set[str], starts: dict[str, datetime], *, end: datetime
+) -> None:
+    """Keep the watchlist and everything owned at a full year of prices.
+
+    Six of the fifteen watchlist names are outside the S&P 500, so the refresh
+    never fetched them and no agent could judge them (2027-01-01).
+    """
+    from trading.agents.conviction import live_positions, load_book, watchlist_symbols
+
+    try:
+        wanted = {
+            *watchlist_symbols(settings.state_dir),
+            *load_book(settings.state_dir),
+            *(live_positions(settings.state_dir) or {}),
+        }
+    except Exception:
+        logger.bind(component="data").exception("watchlist refresh targets unavailable")
+        return
+    start = end - timedelta(days=420)
+    for sym in wanted:
+        symbols.add(sym)
+        starts[sym] = min(starts.get(sym, start), start)
+
+
 def _humanize_cron(expr: str, tz: str = "UTC") -> str:
     """Translate a 5-field cron string into something humans read.
 
@@ -498,6 +523,7 @@ class Runner:
         no-ops when no chat is configured.
         """
         from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.interval import IntervalTrigger
 
         from trading.runtime.guards import enabled as guards_enabled
         from trading.runtime.market_watch import (
@@ -648,6 +674,35 @@ class Runner:
                 coalesce=True,
             )
 
+        # The free watchers of an on-request desk (2027-01-01). None calls a
+        # model or touches an order; each tells the operator when a cycle may
+        # be worth running. They need only Yahoo, Google News and Polymarket.
+        from trading.runtime import conviction_scan as _scan
+
+        for job_id, run, trigger in (
+            ("holdings_news", self._run_holdings_news_async, CronTrigger(minute=20)),
+            ("event_odds", self._run_event_odds_async, CronTrigger(minute="10,40")),
+            (
+                "market_signal",
+                self._run_market_signal_async,
+                CronTrigger(day_of_week="mon-fri", hour=16, minute=45, timezone="America/New_York"),
+            ),
+            (
+                "conviction_scan",
+                self._run_conviction_scan_async,
+                CronTrigger(
+                    day_of_week="mon-fri",
+                    hour=_scan.SCHEDULE_HOUR,
+                    minute=_scan.SCHEDULE_MINUTE,
+                    timezone=_scan.SCHEDULE_TIMEZONE,
+                ),
+            ),
+            ("operator_requests", self._check_operator_flags, IntervalTrigger(seconds=30)),
+        ):
+            self._scheduler.add_job(
+                run, trigger, id=job_id, replace_existing=True, max_instances=1, coalesce=True
+            )
+
         # Market watch follows the cache by 70 minutes. The local constants
         # also drive restart catch-up, preventing DST drift between paths.
         self._scheduler.add_job(
@@ -659,6 +714,23 @@ class Runner:
                 timezone=SCHEDULE_TIMEZONE,
             ),
             id="market_watch",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        # Crowded-dump watch: PAPER ONLY (runtime/crowd_watch.py). Local cache,
+        # no LLM, no orders; after the cache refresh and market watch.
+        from trading.runtime import crowd_watch as _cw_mod
+
+        self._scheduler.add_job(
+            self._run_crowd_watch_async,
+            CronTrigger(
+                day_of_week="mon-fri",
+                hour=_cw_mod.SCHEDULE_HOUR,
+                minute=_cw_mod.SCHEDULE_MINUTE,
+                timezone=_cw_mod.SCHEDULE_TIMEZONE,
+            ),
+            id="crowd_watch",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -1263,6 +1335,7 @@ class Runner:
             # rather than append), so a restart after its post-close slot should
             # repair the dashboard's missing reading immediately.
             self._start_startup_market_watch_catchup()
+            self._start_first_readings()
 
             # Startup reconciliation ran before the banner (above). Today
             # (May 2026) we shipped a bug where broker.get_account silently
@@ -1446,7 +1519,14 @@ class Runner:
         else:
             book = mech or "(no strategy)"
         lines = [head, f"*Book* · {book}"]
-        if pm > 0:
+        from trading.agents.conviction import enabled as conviction_style
+
+        if conviction_style():
+            lines.append(
+                "*Style* · best-in-class companies at a low price, your watchlist first, held for "
+                "about a year"
+            )
+        elif pm > 0:
             lines.append(
                 f"*Candidates* · momentum ranking of the {cfg.universe.upper()} "
                 "(top 30, informs the PM)"
@@ -1460,6 +1540,8 @@ class Runner:
             lines.append(
                 f"*Next cycle* · {local:%a %d %b, %H:%M} {where}{cadence} — or /cycle any time"
             )
+        elif every == 0:
+            lines.append("*Cycles* · only when you ask: /cycle. Nothing is scheduled")
         if recon_note:
             lines.append(f"*Broker* · {recon_note}")
         halted = False
@@ -2113,6 +2195,136 @@ class Runner:
             except Exception:
                 logger.bind(component="market_watch").exception("market watch failed")
 
+    async def _run_crowd_watch_async(self) -> None:
+        """Paper-track crowded-dump rebounds. Info only; never the order path."""
+        try:
+            from trading.runtime import crowd_watch
+
+            result = await asyncio.to_thread(crowd_watch.run, settings.state_dir, settings.data_dir)
+            card = result.get("scorecard") or {}
+            for ev in result.get("graded") or []:
+                self.alerts.info(crowd_watch.format_graded(ev, card))
+            if result.get("new"):
+                self.alerts.info(crowd_watch.format_new(result["new"]))
+        except Exception:
+            logger.bind(component="crowd_watch").exception("crowd watch failed")
+
+    async def _run_holdings_news_async(self, *, force: bool = False) -> None:
+        """Free news on what we own, plus big stories on the watchlist."""
+        try:
+            from trading.agents.conviction import live_positions, watchlist_symbols
+            from trading.data.fundamentals_source import ensure_fundamentals
+            from trading.runtime import holdings_news
+
+            if not force and not holdings_news.enabled():
+                return
+            state = settings.state_dir
+            own, watch = live_positions(state) or {}, watchlist_symbols(state)
+
+            def _pass() -> dict[str, Any]:
+                # The cache also holds each company's name, which is what a
+                # headline uses. A name it cannot find falls back to the ticker.
+                known = ensure_fundamentals(
+                    Path(settings.data_dir) / "fundamentals.parquet", [*own, *watch], budget_s=60
+                )
+                names = {s: known[s].name for s in [*own, *watch] if s in known}
+                return holdings_news.run_holdings_news(
+                    state, holdings=own, watchlist=watch, names=names, force=force
+                )
+
+            result = await asyncio.to_thread(_pass)
+            if result["send"]:
+                self.alerts.info(holdings_news.format_news(result))
+        except Exception:
+            logger.bind(component="holdings_news").exception("holdings news failed")
+
+    async def _run_event_odds_async(self) -> None:
+        """Free: betting odds on wars, tariffs and the Fed that moved fast."""
+        try:
+            from trading.agents.conviction import live_positions
+            from trading.runtime import event_odds
+
+            found = await asyncio.to_thread(event_odds.run, settings.state_dir)
+            if found["send"]:
+                own = sorted(live_positions(settings.state_dir) or {})
+                self.alerts.warning(event_odds.format_alert(found["send"], own))
+        except Exception:
+            logger.bind(component="event_odds").exception("event odds failed")
+
+    async def _run_market_signal_async(self) -> None:
+        """Free: risk ahead, all clear, panic. After the close, on a change."""
+        try:
+            from trading.runtime import market_signal
+
+            state = await asyncio.to_thread(market_signal.run, settings.state_dir)
+            for kind in state["alerts"]:
+                self.alerts.warning(market_signal.format_alert(kind, state))
+        except Exception:
+            logger.bind(component="market_signal").exception("market signal failed")
+
+    async def _run_conviction_scan_async(self) -> None:
+        """Free: great companies that just got cheap, and plans that are due."""
+        try:
+            from trading.agents import conviction
+            from trading.runtime import conviction_scan
+
+            if not conviction.enabled():
+                return
+            found = await asyncio.to_thread(
+                conviction_scan.run, settings.state_dir, Path(settings.data_dir)
+            )
+            text = conviction_scan.format_found(found)
+            if text:
+                self.alerts.info(text)
+        except Exception:
+            logger.bind(component="conviction_scan").exception("conviction scan failed")
+
+    async def _check_operator_flags(self) -> None:
+        """``/news now`` and ``/check SYM``: the bot drops a file, we do the work.
+
+        The bot must stay free to take a /halt, and a company check is two long
+        model calls, so neither runs in its process.
+        """
+        from trading.runtime.holdings_news import FLAG_FILENAME
+
+        flag = settings.state_dir / FLAG_FILENAME
+        if flag.exists():
+            with contextlib.suppress(OSError):
+                flag.unlink()
+            await self._run_holdings_news_async(force=True)
+        for request in sorted(settings.state_dir.glob("company_check_*.flag")):
+            symbol = request.stem.removeprefix("company_check_").upper()
+            with contextlib.suppress(OSError):
+                request.unlink()
+            try:
+                from trading.agents.company_check import check_on_request
+
+                self.alerts.info(
+                    await asyncio.to_thread(
+                        check_on_request, symbol, settings.state_dir, Path(settings.data_dir)
+                    )
+                )
+            except Exception as exc:
+                logger.bind(component="company_check").exception(f"/check {symbol} failed")
+                self.alerts.warning(f"The check on {symbol} failed: {type(exc).__name__}.")
+
+    def _start_first_readings(self) -> None:
+        """After a deploy, do not leave /risk and /board empty until tonight.
+
+        Both read public data only. The market signal also says at once when
+        the risk alarm is already on.
+        """
+        from trading.agents import conviction
+        from trading.runtime import market_signal
+
+        async def _catch_up() -> None:
+            if market_signal.load(settings.state_dir) is None:
+                await self._run_market_signal_async()
+            if conviction.enabled() and conviction.load_board(settings.state_dir) is None:
+                await self._run_conviction_scan_async()
+
+        self._first_readings_task = asyncio.create_task(_catch_up(), name="first-readings")
+
     def _start_startup_market_watch_catchup(self) -> None:
         """Start a missed post-close collection without delaying trading."""
         from trading.runtime.market_watch import needs_startup_catchup
@@ -2203,14 +2415,23 @@ class Runner:
         the digest. Advisory only — writes to memory and Telegram, never
         to the order path. Failures are logged and swallowed."""
         try:
-            from trading.agents.committee import format_digest_compact, run_committee
+            from trading.agents.committee import (
+                active_agents,
+                format_digest_compact,
+                run_committee,
+            )
             from trading.agents.context import build_context
+            from trading.memory.scorecard import for_prompt
             from trading.memory.store import default_store
 
             await self._run_positioning_async()
+            await asyncio.to_thread(self._ensure_conviction_board)
             mem = default_store()
             ctx = await asyncio.to_thread(build_context, settings.state_dir, settings.data_dir)
-            digest = await asyncio.to_thread(run_committee, ctx, mem, calibration=mem.calibration())
+            record = await asyncio.to_thread(for_prompt, mem, Path(settings.data_dir))
+            digest = await asyncio.to_thread(
+                run_committee, ctx, mem, calibration=record, agents=active_agents()
+            )
             # Persist the full debate for /detail; send only the summary.
             import json as _json
 
@@ -2220,6 +2441,24 @@ class Runner:
             self.alerts.info(format_digest_compact(digest))
         except Exception:
             logger.bind(component="agents").exception("committee run failed")
+
+    @staticmethod
+    def _ensure_conviction_board() -> None:
+        """Give the debate companies to talk about when the last board is old.
+
+        The evening scan normally built it. After a deploy or a long stop
+        there is none, and the agents would be arguing about nothing.
+        """
+        from trading.agents import conviction
+
+        if not conviction.enabled():
+            return
+        board = conviction.load_board(settings.state_dir)
+        if board is not None and not board.get("unavailable"):
+            return
+        from trading.runtime.conviction_scan import build_board
+
+        build_board(settings.state_dir, Path(settings.data_dir))
 
     #: A decision this recent makes a queued scheduled PM run redundant.
     SCHEDULED_PM_REUSE_MINUTES: float = 30.0
@@ -2414,7 +2653,7 @@ class Runner:
             from trading.runner.holds import load_holds
             from trading.runner.state import RunnerStore
             from trading.runtime import commands as cmds
-            from trading.runtime.guards import check_guards, last_prices
+            from trading.runtime.guards import alert_only_names, check_guards, last_prices
 
             def _pass() -> dict:
                 snap = RunnerStore(settings.state_dir / "runner.db").latest_snapshot()
@@ -2458,6 +2697,7 @@ class Runner:
                     prices=px,
                     equity=float(snap.equity),
                     holds=set(load_holds(settings.state_dir)),
+                    alert_only=alert_only_names(settings.state_dir),
                 )
 
             result = await asyncio.to_thread(_pass)
@@ -2539,11 +2779,9 @@ class Runner:
                 llm_allowed=force or llm_approved or not llm_gate.required(),
             )
             if result.get("needs_approval"):
-                top = "\n".join(f"• {t[:140]}" for t in result.get("awaiting_top") or [])
-                self._request_llm_approval(
-                    "event_watch",
-                    detail=f"{result.get('awaiting', 0)} screened-in headline(s), e.g.:\n{top}",
-                )
+                from trading.runtime.event_watch import format_awaiting
+
+                self._request_llm_approval("event_watch", detail=format_awaiting(result))
             events = result.get("send") or []
             if result.get("quiet") or not events:
                 if force:
@@ -3002,6 +3240,7 @@ class Runner:
             default_start = end - _td(days=30)
             starts = {symbol: default_start for symbol in symbols}
             _add_reference_targets(symbols, starts, end=end)
+            _add_conviction_targets(symbols, starts, end=end)
             # Deliberately include subjects blocking the scorecard. The
             # configured universe can be all stocks while a committee made
             # calls on SPY, QQQ or a sector ETF; refreshing only the former
@@ -3378,6 +3617,19 @@ class Runner:
             ts = ts.replace(tzinfo=timezone.utc)
         return (datetime.now(tz=timezone.utc) - ts).total_seconds() / 3600.0
 
+    #: A debate younger than this is still about the same market.
+    DEBATE_FRESH_HOURS: float = 72.0
+
+    @staticmethod
+    def _committee_age_h() -> float:
+        """Hours since the last debate; infinite when there is none on file."""
+        try:
+            raw = json.loads((settings.state_dir / "last_committee.json").read_text())
+            stamp = datetime.fromisoformat(str(raw["ts"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            return float("inf")
+        return (datetime.now(tz=timezone.utc) - stamp).total_seconds() / 3600.0
+
     async def _refresh_pm_before_manual_cycle(self) -> None:
         """A manual /cycle is a PM decision point, like a scheduled one.
 
@@ -3412,6 +3664,13 @@ class Runner:
             return
         stale = "none on file" if age is None else f"the last one is {age:.0f}h old"
         logger.bind(component="agent_pm").info(f"manual cycle refreshes PM first ({stale})")
+        from trading.runner.cadence import on_request
+
+        # With no schedule there is no Friday debate to lean on. Without a
+        # fresh one the agents would also stop making calls, and nobody could
+        # tell any more which of them is worth listening to.
+        if on_request(settings) and self._committee_age_h() > self.DEBATE_FRESH_HOURS:
+            await self._run_committee_async()
         try:
             await self._run_agent_pm_async()
         except Exception:

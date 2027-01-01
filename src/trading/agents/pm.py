@@ -112,6 +112,7 @@ CLUSTERS: dict[str, frozenset[str]] = {
             "GLW",
             "AAPL",
             "MSFT",
+            "GOOG",
             "GOOGL",
             "META",
             "AMZN",
@@ -543,6 +544,8 @@ def _evidence_window_days() -> float:
         every, _anchor = cadence_from(settings)
     except Exception:
         every = 1
+    if every == 0:
+        return 30.0  # on request: no cadence to follow, so a month of evidence
     return 7.0 * every + 1.0
 
 
@@ -610,6 +613,7 @@ def _record_origin_snapshots(
     now_iso: str,
     off_ladder: list[str],
     exception_rows: list[dict[str, Any]],
+    selection_origin: str = "pm_selection",
 ) -> None:
     """Record PM and operator choices against immutable current evidence.
 
@@ -638,7 +642,7 @@ def _record_origin_snapshots(
                 symbol = str(row["symbol"]).upper()
                 mem.add_shadow(
                     symbol=symbol,
-                    origin="pm_selection",
+                    origin=selection_origin,
                     disposition="taken" if symbol in weights else "passed",
                     rank=int(row["rank"]) if isinstance(row.get("rank"), int) else None,
                     score=float(row["score"])
@@ -772,6 +776,19 @@ def _budgeted_prompt(payload: dict[str, Any], budget: int = PROMPT_BUDGET) -> st
             if s is not None:
                 return done(s)
     return done(json.dumps(p, default=str))
+
+
+def _agent_scores(mem: MemoryStore) -> list[dict[str, Any]]:
+    """Each agent's record the fair way (memory/scorecard.py), or the raw one.
+
+    The raw table graded stock calls on their absolute move and counted
+    "flat" as right only inside half a percent, so it mostly measured how
+    often an agent said "flat" (2027-01-01).
+    """
+    from trading.core.config import settings
+    from trading.memory.scorecard import for_prompt
+
+    return for_prompt(mem, Path(settings.data_dir))
 
 
 def _default_llm(system: str, prompt: str) -> dict[str, Any]:
@@ -1232,7 +1249,33 @@ def run_agent_pm(
     from trading.runner.exclusions import load_exclusions
 
     excluded = frozenset(load_exclusions(Path(state_dir)))
-    review_plan = _candidate_review_plan(context, stocks=stocks, held=held, excluded=excluded)
+
+    # Conviction style (agents/conviction.py). The style travels with the
+    # candidate snapshot, so charter, ladder and rules can never disagree.
+    from trading.agents.conviction import board_of
+
+    charter = PM_CHARTER
+    desk = None
+    board = board_of(context)
+    if board is not None:
+        from trading.agents.conviction_pm import CONVICTION_CHARTER, prepare
+
+        desk = prepare(
+            context,
+            board,
+            state_dir,
+            pinned=held,
+            excluded=excluded,
+            now=decision_at,
+            llm=llm if injected_llm else None,
+        )
+        charter, context, stocks = CONVICTION_CHARTER, desk.context, desk.allowed
+        held |= desk.hands_off
+    review_plan = (
+        desk.review_plan
+        if desk
+        else _candidate_review_plan(context, stocks=stocks, held=held, excluded=excluded)
+    )
     decision_context = _fresh_headlines(context, decision_at)
 
     # Standing instructions the operator left from Telegram. Passed as
@@ -1274,11 +1317,13 @@ def run_agent_pm(
             )
         ),
         "agent_takes": takes,
-        "agent_calibration": mem.calibration(),
+        "agent_calibration": _agent_scores(mem),
         "sentinel_alert": sentinel_state or None,
         "today_context": _relabel_operator_account(decision_context),
         "recent_committee_rulings": rulings,
     }
+    if desk:
+        payload.update(desk.payload())
     payload["sentinel_scope_review"] = _sentinel_scope(sentinel_state, held)
     # Forecasts as evidence, if the operator switched that on. Looked up for
     # every name the PM is asked to review or already holds. A failure here
@@ -1299,6 +1344,8 @@ def run_agent_pm(
     if shadow_forecasts:
         payload["shadow_forecasts"] = shadow_forecasts
     payload["evidence_catalog"] = _evidence_catalog(payload, decision_at)
+    if desk:
+        payload["evidence_catalog"].update(desk.evidence())
     if shadow_forecasts:
         # The per-stock numbers now live in evidence_catalog; keep only the
         # reading guide and track record here rather than send them twice.
@@ -1310,7 +1357,7 @@ def run_agent_pm(
         Path(state_dir),
         {
             "created_at": decision_at.isoformat(),
-            "system": PM_CHARTER,
+            "system": charter,
             "prompt": prompt,
             "model": _model_metadata(injected_llm),
             "source_hashes": _source_hashes(),
@@ -1322,7 +1369,7 @@ def run_agent_pm(
     audit_directory = _audit_dir(Path(state_dir), audit_id)
 
     try:
-        out = llm(PM_CHARTER, prompt)
+        out = llm(charter, prompt)
         if not isinstance(out, dict):
             raise ValueError("PM response must be an object")
     except Exception as e:
@@ -1351,6 +1398,8 @@ def run_agent_pm(
     unpriced_targets = [s for s in weights if s not in px]
     for s in unpriced_targets:
         weights.pop(s)  # no mark, no trade — that weight stays in cash
+    if desk:
+        weights = desk.enforce(weights, prior_weights, px, held | excluded)
     hard_clamp_adjustments = _surviving_clamp_adjustments(clamp_adjustments, set(weights))
     raw_targets = out.get("target_weights") or {}
     raw_symbols = (
@@ -1384,7 +1433,7 @@ def run_agent_pm(
         }
         repair_prompt = json.dumps(repair_payload, default=str)
         try:
-            repaired = llm(PM_CHARTER, repair_prompt)
+            repaired = llm(charter, repair_prompt)
             _write_record(
                 audit_directory, "attempt-2.json", {"prompt": repair_prompt, "response": repaired}
             )
@@ -1550,6 +1599,7 @@ def run_agent_pm(
         now_iso=now_iso,
         off_ladder=off_ladder,
         exception_rows=exception_rows,
+        selection_origin="conviction_pm" if desk else "pm_selection",
     )
 
     book = {
@@ -1567,6 +1617,8 @@ def run_agent_pm(
         "marks_ts": now_iso,
     }
     _save(pm_dir, "portfolio.json", book)
+    if desk:
+        desk.save(weights, px, mem)
 
     # Keep the LLM's original prose for audit, but never use it as the
     # operator-facing execution record when hard constraints have changed
@@ -1575,7 +1627,10 @@ def run_agent_pm(
     # dropped symbol remains in the allocation).
     model_rationale = str(out.get("rationale", ""))
     constraints_changed_target = (
-        bool(hard_clamp_adjustments) or sentinel_cap is not None or bool(dropped)
+        bool(hard_clamp_adjustments)
+        or sentinel_cap is not None
+        or bool(dropped)
+        or bool(desk and desk.notes)
     )
     execution_summary = _executed_target_summary(
         gross_weight=gross_weight,
@@ -1631,6 +1686,9 @@ def run_agent_pm(
         if shadow_forecasts
         else None,
         "sentinel_scope_review": payload["sentinel_scope_review"],
+        # None in classic style. The company checks, the desk's rules that
+        # fired and each holding's plan (agents/conviction_pm.py).
+        "conviction": desk.report() if desk else None,
         "decision_prices": px,
         "evidence_freshness": {
             "decision_at": decision_at.isoformat(),
@@ -1738,6 +1796,7 @@ def run_agent_pm(
                 "off_ladder_exception_ids",
                 "off_ladder_pending_approval",
                 "off_ladder_invalid_exception",
+                "conviction",
             )
         },
         actor="pm",
@@ -1900,6 +1959,9 @@ def format_account_translation(
 
 
 _SOURCE_LABEL = {
+    "watchlist": "your watchlist",
+    "sudden_drop": "sudden drop",
+    "on_sale": "on sale",
     "momentum_slow": "momentum",
     "momentum_fast_rel": "fast rel-strength",
     "pullback_support": "pullback to support",
@@ -1996,8 +2058,10 @@ def format_pm_digest(
     # Say it when the book has stopped evolving. Weight churn reads as
     # activity in this digest; an unchanged name set does not, and that is
     # precisely the failure mode that went a month unnoticed.
+    # In conviction style the same names for months is the plan, not a fault.
     stale = int(result.get("cycles_since_name_change") or 0)
-    if stale >= STALE_BOOK_CYCLES:
+    conviction = result.get("conviction")
+    if stale >= STALE_BOOK_CYCLES and not conviction:
         lines.append(f"⚠️ *same names for {stale} cycles* — book is not evolving")
     if result.get("candidate_ladder_seen") is False:
         lines.append("⚠️ _no candidate ladder this cycle — the PM had no new-name feed_")
@@ -2024,6 +2088,11 @@ def format_pm_digest(
     if result.get("stale_marks"):
         lines.append(f"_(marked from stored closes: {', '.join(result['stale_marks'])})_")
     lines.extend(_format_idea_sources(result))
+
+    if conviction:
+        from trading.agents.conviction_pm import format_lines
+
+        lines.extend(format_lines(conviction, result.get("weights") or {}))
 
     lines.append("")
     lines.append("*Target weights:*")

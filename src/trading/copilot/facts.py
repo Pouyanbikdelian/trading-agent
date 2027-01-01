@@ -528,6 +528,8 @@ def config_now(state_dir: Path) -> dict[str, Any]:
     # on 2026-08-07 ("I changed the sleeve and nothing happened"). A
     # config reporter that reports the config as it was at import time
     # would be worse than useless: confidently wrong.
+    from trading.agents import conviction
+    from trading.agents.committee import active_agents
     from trading.core.config import get_settings
     from trading.runtime.guards import PRICE_SANITY_PCT, _env_f
     from trading.runtime.guards import enabled as guards_enabled
@@ -570,6 +572,34 @@ def config_now(state_dir: Path) -> dict[str, Any]:
             "A PM decision older than this is REFUSED, not traded. So "
             "`/pm run` must precede `/cycle` within this window."
         ),
+    }
+
+    out["how_stocks_are_picked"] = {
+        "desk_style": s.desk_style,
+        "_styles": (
+            "conviction = best-in-class companies at a genuinely low price, the operator's "
+            "watchlist first, held for about a year. classic = the momentum ranking."
+        ),
+        "committee_voices": list(active_agents()),
+        "company_checks_per_run": s.company_check_max,
+        "_conviction_rules_in_code": {
+            "setup": (
+                f"at least {-conviction.DEEP:.0%} below the 52-week high and worth $20bn or more "
+                "for full size, best after a sudden drop against SPY in the last "
+                f"{conviction.SETUP_SESSIONS} sessions; from {-conviction.ON_SALE:.0%} at half size"
+            ),
+            "a_new_name_needs": "a passed company check (two model calls: analyst, then skeptic)",
+            "a_holding_is_sold_only_when": (
+                "the price is back at its old high, a year has passed, or a company check says "
+                "the business is damaged. The position guards are separate and can still sell"
+            ),
+            "most_names": conviction.MAX_NAMES,
+            "most_per_name": conviction.MAX_WEIGHT,
+            "most_per_name_at_half_size": conviction.MAX_WEIGHT_HALF,
+            "half_size_is_for": "less than 35% below the high, under $20bn, or losing money",
+            "the_operators_own_shares": "checked and reported, never traded by the desk",
+        },
+        "_where_it_is_explained": "docs/CONVICTION_DESK.md",
     }
 
     out["risk_limits"] = {
@@ -615,6 +645,10 @@ def config_now(state_dir: Path) -> dict[str, Any]:
             "HIGH-WATER MARK since entry, not from today's open, and the "
             "stop only ever rises. Most S&P names land on the floor."
         ),
+        "conviction_holdings": _os.getenv("GUARD_CONVICTION", "sell"),
+        "_conviction_holdings_means": (
+            "'sell' = the trailing stop sells them like anything else; 'alert' = it only warns"
+        ),
         "take_profit_pct": _env_f("GUARD_TP_PCT", None),
         "profit_ratchet_on": ratchet_on,
         "ratchet_floor": ratchet_floor,
@@ -657,6 +691,10 @@ def config_now(state_dir: Path) -> dict[str, Any]:
         "cycle_cron": _os.getenv("CRON", "(compose default)"),
         "cycle_cron_timezone": _os.getenv("SCHEDULE_TZ", "UTC"),
         "cycle_every_weeks": _os.getenv("CYCLE_EVERY_WEEKS", "1"),
+        "_cycle_every_weeks_zero_means": (
+            "no scheduled cycle, PM run or committee debate; each happens only when the "
+            "operator types the command"
+        ),
         "cycle_anchor_date": _os.getenv("CYCLE_ANCHOR_DATE", "(default 2026-10-09)"),
         "agent_pm_runs": (
             "45 minutes before each scheduled cycle (same weeks), and before a manual "
@@ -866,8 +904,10 @@ def operator_interface(state_dir: Path) -> dict[str, Any]:
         ),
         "track a research name": (
             "say 'add NVDA to our watchlist' or use /watchlist add NVDA. "
-            "The bot stages an approval-bound dashboard/research change only; "
+            "The bot stages a change that applies once approved; "
             "it does not add a tradable universe member or place an order. "
+            "On a conviction desk the agents look at these names first, and one that gets "
+            "cheap is checked before any other and can then become a proposed purchase. "
             "/watchlist undo stages an approval-bound reversal of the last change."
         ),
         "stop a position being sold": (

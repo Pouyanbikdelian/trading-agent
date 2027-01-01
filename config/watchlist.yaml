@@ -1,6 +1,7 @@
-# Watchlist — names you want charted on the dashboard's Holdings & Watchlist
-# card alongside actual positions. Hand-curated; edit freely, takes effect on
-# the next dashboard refresh (config/ is bind-mounted, no rebuild needed).
+# Watchlist — the companies every agent looks at first (DESK_STYLE=conviction),
+# and the ones charted on the dashboard's Holdings & Watchlist card.
+# Hand-curated; edit freely, takes effect on the next run or refresh (config/
+# is bind-mounted, no rebuild needed). From the phone: /watchlist add SYMBOL.
 watchlist:
   - NVDA
   - GOOG

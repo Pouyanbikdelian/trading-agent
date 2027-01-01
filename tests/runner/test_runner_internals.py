@@ -570,6 +570,7 @@ def test_run_forever_registers_no_jobs_until_live_bootstrap_has_verified_the_bro
     runner = _bare_runner(tmp_path)
     runner._startup_market_watch_task = None
     runner._start_startup_market_watch_catchup = lambda: None
+    runner._start_first_readings = lambda: None
     runner._reconcile_startup = lambda: None
     attempts: list[str] = []
     failure_seen = asyncio.Event()

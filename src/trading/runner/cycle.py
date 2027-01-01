@@ -189,6 +189,30 @@ def _scaled_strategy_targets(
     return {key: weight * strategy_sleeve_pct for key, weight in target_weights.items()}
 
 
+def _regime_sleeve_pct() -> float:
+    """The regime ETF sleeve's share, zero on a conviction desk.
+
+    The sleeve is a tactical ETF rotation. The owner asked for it to go when
+    the desk moved to buying and holding companies (2027-01-01).
+    """
+    from trading.agents.conviction import enabled
+    from trading.core.config import settings as _s
+
+    return 0.0 if enabled() else float(getattr(_s, "regime_sleeve_pct", 0.0) or 0.0)
+
+
+def _owners_shares(state_dir: Path | str) -> set[str]:
+    """On a conviction desk, names the owner bought himself.
+
+    The list of names the PM once held is not proof that it still does. 40
+    NVDA were sold on 2026-10-08 and the owner has been buying his own since 5
+    November; a zero target for "what the PM no longer wants" would sell his.
+    """
+    from trading.agents import conviction
+
+    return (conviction.own_shares(state_dir) or set()) if conviction.enabled() else set()
+
+
 class Cycle:
     """All-in-one bound cycle. Construct once at startup; call ``run_cycle()``
     every bar."""
@@ -2259,9 +2283,7 @@ class Cycle:
     def _add_regime_instruments(self, instruments: list[Any]) -> list[Any]:
         """Price the regime sleeve's ETFs. No-op at sleeve 0, never raises."""
         try:
-            from trading.core.config import settings as _s
-
-            if float(getattr(_s, "regime_sleeve_pct", 0.0) or 0.0) <= 0:
+            if _regime_sleeve_pct() <= 0:
                 return instruments
             from trading.core.types import AssetClass, Instrument
             from trading.strategies.regime_switch import ALL_SYMBOLS
@@ -2308,7 +2330,7 @@ class Cycle:
         """
         from trading.core.config import settings as _s
 
-        pct = float(getattr(_s, "regime_sleeve_pct", 0.0) or 0.0)
+        pct = _regime_sleeve_pct()
         if pct <= 0:
             return signal
         from trading.portfolio.regime_sleeve import (
@@ -2626,8 +2648,12 @@ class Cycle:
         # strategy still wants the name, its weight is the answer and the
         # PM exiting is not a reason to sell the strategy's position.
         exited: list[str] = []
+        own = _owners_shares(_s.state_dir)
         for k in sorted(result.exiting):
             if k in merged:
+                continue
+            if k.split(":", 1)[-1].upper() in own:
+                logger.bind(component="cycle").info(f"{k}: the owner's own shares, left alone")
                 continue
             if k not in instruments_by_key:
                 # Unpriceable this cycle; the zero would be rejected
@@ -4035,6 +4061,13 @@ class Cycle:
             sectors = self._resolve_sector_map(mapped, cfg, announce_missing=False) or {}
             snapshot["shadow_sector_map"] = {k.split(":")[-1]: v for k, v in sectors.items()}
             snapshot["quote_currencies"] = {i.symbol: i.currency for i in universe_instruments}
+            from trading.agents.conviction import enabled as conviction_style
+
+            if conviction_style():
+                # The momentum ranking stays in the snapshot for the shadow
+                # ledger; the PM and the committee read the board instead.
+                snapshot["conviction_board"] = self._conviction_board(prices)
+                return ranked, snapshot
             # Several independent idea screens beside the momentum ranking.
             # Best-effort: a failure costs the PM the extra ideas, never the
             # snapshot (2026-12-10: two months of the same momentum names).
@@ -4060,6 +4093,55 @@ class Cycle:
                 snapshot["idea_board_unavailable"] = f"{type(exc).__name__}: {exc}"[:200]
                 logger.bind(component="cycle").exception("idea board failed; ladder only")
         return ranked, snapshot
+
+    def _conviction_board(self, prices: pd.DataFrame) -> dict[str, Any]:
+        """Best-in-class names at a low price, from this cycle's own prices.
+
+        SPY, the watchlist and owned names outside the universe are loaded
+        beside the price frame, never into it: a name added to the frame would
+        enter the mechanical ranking too. Never raises; a board that could not
+        be built says so and blocks new buys (agents/conviction.py).
+        """
+        from trading.agents.conviction import assemble_board, save_board
+        from trading.core.config import settings as _s
+        from trading.core.types import AssetClass, Instrument
+
+        now = self._clock()
+        freq: Frequency = self.config.freq  # type: ignore[assignment]
+
+        def load(symbol: str) -> pd.Series | None:
+            instrument = Instrument(symbol=symbol, asset_class=AssetClass.EQUITY)
+            try:
+                frame = (
+                    self.cache.get_bars(
+                        self.source_factory(instrument),
+                        instrument,
+                        now - timedelta(days=420),
+                        now,
+                        freq,
+                    )
+                    if self.config.auto_refresh
+                    else self.cache.read(instrument, freq)
+                )
+            except Exception as exc:
+                logger.bind(component="cycle", symbol=symbol).warning(f"no prices: {exc!r}")
+                frame = self.cache.read(instrument, freq)
+            if frame.empty or self.config.price_column not in frame.columns:
+                return None
+            return frame[self.config.price_column].dropna().iloc[-260:]
+
+        board = assemble_board(
+            self._state_dir(),
+            closes={str(c).upper(): prices[c] for c in prices.columns},
+            load=load,
+            fundamentals_path=Path(_s.data_dir) / "fundamentals.parquet",
+            refresh=self.config.auto_refresh,
+        )
+        try:
+            save_board(self._state_dir(), board)
+        except Exception:
+            logger.bind(component="cycle").exception("conviction board not saved")
+        return board
 
     def _entry_percentiles(self, prices: pd.DataFrame, window: int = 252) -> dict[str, float]:
         """Where each name sits in its 52-week range today, 0=low, 1=high.

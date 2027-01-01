@@ -58,6 +58,10 @@ tests/          pytest, fast smoke tests on every change
 docs/           system_map, LEARNING_ARCHITECTURE, GO_LIVE, DRILLS, incidents, deploy
 ```
 
+## How stocks are picked (Phase 14)
+
+`DESK_STYLE=conviction` (the default since 2027-01-01): best-in-class companies at a genuinely low price, the owner's watchlist first, held for about a year, cycles only on request. Design, evidence and the ideas that failed: `docs/CONVICTION_DESK.md`. The rules are code (`agents/conviction.py`), not prompt text. `classic` is the momentum ranking and the eight-voice committee; `tests/conftest.py` runs the older tests on it, and conviction tests switch the style on themselves.
+
 ## The learning layer (Phase 13, advisory only)
 
 Full argument in `docs/LEARNING_ARCHITECTURE.md`.

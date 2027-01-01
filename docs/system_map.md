@@ -16,6 +16,10 @@ trading cycle flows from data to orders.
                                                               Account snapshot
 ```
 
+Since 2027-01-01 the weights come from the conviction desk: best-in-class
+companies at a low price, decided when Yan types `/cycle`. How it chooses, what
+was tested and how to switch back: [CONVICTION_DESK.md](CONVICTION_DESK.md).
+
 The whole system is built around the rule **strategies never construct
 orders**. They emit *target weights*. The risk manager is the only
 component allowed to turn weights into orders, and it is hard-blocking

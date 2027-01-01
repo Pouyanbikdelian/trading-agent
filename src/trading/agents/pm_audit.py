@@ -95,6 +95,9 @@ def _source_hashes() -> dict[str, str]:
     paths.append(root.parent / "reporting" / "pm_shadow.py")
     hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.exists()}
     for relative in (
+        "agents/company_check.py",
+        "agents/conviction.py",
+        "agents/conviction_pm.py",
         "agents/positioning.py",
         "data/positioning.py",
         "runtime/positioning_monitor.py",

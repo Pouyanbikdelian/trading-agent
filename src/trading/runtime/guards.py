@@ -31,6 +31,8 @@ Env knobs (all optional):
                                  set (< 1 and > 0) or the trail stays classic.
                                  Backtested 2026-07-02 (scripts/guard_sweep.py):
                                  0.4 / 1.2 — breathe early, lock in late.
+  GUARD_CONVICTION=sell          'alert' warns on conviction holdings instead
+                                 of selling them at the trailing stop
   GUARD_LOCK_ARM_PCT=            ratchet arms at +X% equity (e.g. 20)
   GUARD_LOCK_GIVEBACK_PCT=       alert after losing Y% of peak gain (e.g. 40)
 """
@@ -40,7 +42,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,22 @@ def _env_f(name: str, default: float | None) -> float | None:
 
 def enabled() -> bool:
     return os.getenv("GUARDS_ENABLED", "false").lower() in ("true", "1", "yes")
+
+
+def alert_only_names(state_dir: Path) -> set[str]:
+    """Conviction holdings that get a warning at their stop instead of a sale.
+
+    Empty unless the owner sets ``GUARD_CONVICTION=alert``. Changing what
+    protects a live position is his decision. The case for it: in the study
+    behind agents/conviction.py the same purchases made money 80% of the time
+    when held to the old high or for a year, and 57% with this trailing stop.
+    The case against: without 2020 the worst tenth lost 30% instead of 11%.
+    """
+    if os.getenv("GUARD_CONVICTION", "sell").strip().lower() != "alert":
+        return set()
+    from trading.agents.conviction import load_book
+
+    return set(load_book(state_dir))
 
 
 def _vol_pct(data_dir: Path, symbol: str, lookback: int = 14) -> float | None:
@@ -209,11 +227,15 @@ def check_guards(
     prices: dict[str, float],
     equity: float | None,
     holds: set[str] | None = None,
+    alert_only: set[str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """One guard pass. Pure decision logic — injectable inputs, no I/O
     beyond the guard state file. Returns exits to submit + alerts to send;
     the runner owns actually doing both.
+
+    ``alert_only`` names are reported, not sold, when they reach their stop
+    (see ``alert_only_names``).
 
     Each position dict may carry ``mark`` — the broker's own valuation of
     the holding. When present it is used to sanity-check the quoted price
@@ -304,7 +326,17 @@ def check_guards(
         # save the roll-up from re-deriving what is already in scope.
         qty = abs(float(p.get("qty", 0.0)))
 
-        if px <= stop_level:
+        if px <= stop_level and sym in (alert_only or set()):
+            warned = state.setdefault("warned", {})
+            last = warned.get(sym)
+            if not last or now - datetime.fromisoformat(last) >= timedelta(days=7):
+                warned[sym] = now.isoformat()
+                alerts.append(
+                    f"📉 {sym} reached its trailing stop: {px:.2f} ≤ {stop_level:.2f}. Kept, "
+                    "because you hold it on conviction. "
+                    f"`/check {sym}` asks whether the business is still intact."
+                )
+        elif px <= stop_level:
             exit_orders.append(
                 {**_exit_record(sym, "trailing_stop", px, qty, avg), "hwm": float(st["hwm"])}
             )

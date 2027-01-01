@@ -35,6 +35,9 @@ LlmFn = Callable[[str, str], dict[str, Any]]  # (system, prompt) -> parsed JSON
 _TAKE_SCHEMA = (
     "Argue your case concretely: name specific tickers, levels, dates and "
     "numbers from the context — no hedged generalities. "
+    "HOW YOU ARE SCORED: a stock call is right when the stock beats SPY ('up') "
+    "or trails it ('down') over your horizon. 'flat' means you have no view; it "
+    "is never scored. Calls on SPY itself are kept apart and do not help you. "
     'Respond ONLY with JSON: {"stance": "bullish|neutral|bearish", '
     '"take": "<4-6 sentences of specific, concrete reasoning>", '
     '"prediction": {"subject": "<ticker or SPY>", "direction": "up|down|flat", '
@@ -155,6 +158,67 @@ CHARTERS: dict[str, str] = {
         "a flat call — do not manufacture conviction. " + _TAKE_SCHEMA
     ),
 }
+
+#: The voices that run in conviction style, and why the other five do not
+#: (2027-01-01). Of 44 graded calls from 23 October to 5 November 2026, the
+#: narrator, quant, trader, risk officer and position coach spent most of
+#: theirs on SPY or on "flat". On single stocks against SPY the creative was
+#: right 6 of 6 times and the street analyst 5 of 6; the scout was 0 of 6, on
+#: only three different ideas. Two falling weeks prove nothing either way, so
+#: the three that name stocks stay on probation and `/memory` keeps score.
+#: AGENTS_ACTIVE brings any voice back without a code change.
+CONVICTION_ROSTER: tuple[str, ...] = ("street", "scout", "creative")
+
+_BOARD_RULE = (
+    "candidate_ladder lists great companies that are cheap now: the owner's watchlist "
+    "first, then companies hit by sudden bad news. Work from it. The owner buys the best "
+    "business in its field when the price is genuinely low and holds it for about a year, so "
+    "a chart pattern is not an argument. Name ONE company as your prediction's subject. "
+)
+
+CONVICTION_CHARTERS: dict[str, str] = {
+    "street": (
+        "You are the Street analyst on a desk that owns a few of the best companies in the "
+        "world. Your question: has the market overreacted? "
+        + _BOARD_RULE
+        + "Compare how far the price fell with what actually changed in next year's sales and "
+        "profit, using valuation, growth and the dated headlines. You are given no analyst "
+        "ratings, so quote none. Say what is priced in and what is not. " + _TAKE_SCHEMA
+    ),
+    "scout": (
+        "You are the Scout. Your question: who is putting real money behind this business? "
+        + _BOARD_RULE
+        + "Look for committed money with a name on it: signed contracts, government and defence "
+        "awards, capacity deals, a large partner taking a stake, management buying shares. "
+        "Weigh it by size and by who is paying. Opinion pieces show mood, not money. "
+        "STANDING OPERATOR DIRECTIVE: quantum computing is a permanent watch theme. Follow the "
+        "pure-plays and the big-tech programmes, and the contracts, national-lab partnerships "
+        "and suppliers behind them, and flag good entries after a correction without waiting "
+        "for momentum. Say so when the space is overheated. " + _TAKE_SCHEMA
+    ),
+    "creative": (
+        "You are the Creative, a contrarian who cannot see the desk's positions. Your "
+        "question: which great company is everyone afraid of for the wrong reason, or in love "
+        "with for the wrong reason? "
+        + _BOARD_RULE
+        + "Use social posts and named investors in the headlines as clues, never as proof: check "
+        "source_trust, and cite the source key (e.g. 'reddit:u/TheCrux99') so it can be "
+        "scored. Argue one idea hard. If you have none, say so with a flat call. " + _TAKE_SCHEMA
+    ),
+}
+
+
+def active_agents() -> tuple[str, ...]:
+    """Who speaks: AGENTS_ACTIVE if set, else the roster of the desk's style."""
+    from trading.agents.conviction import enabled
+    from trading.core.config import settings
+
+    named = [a.strip().lower() for a in str(settings.agents_active or "").split(",")]
+    chosen = tuple(a for a in named if a in CHARTERS)
+    if chosen:
+        return chosen
+    return CONVICTION_ROSTER if enabled() else tuple(CHARTERS)
+
 
 CHALLENGER_CHARTER = (
     "You are the Challenger — professionally disagreeable. You will be shown "
@@ -570,8 +634,11 @@ def run_committee(
     *,
     llm: LlmFn | None = None,
     calibration: list[dict[str, Any]] | None = None,
+    agents: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """One full committee cycle. Returns the digest payload (also journaled).
+
+    ``agents`` limits who speaks (the runner passes ``active_agents()``).
 
     ``context``: pre-gathered system state (positions, signals, monitors,
     dossiers, trust table, lessons). Built by the runner — this function
@@ -585,7 +652,13 @@ def run_committee(
     takes: dict[str, dict[str, Any]] = {}
     unavailable_agents: list[str] = []
 
+    ladder = context.get("candidate_ladder")
+    conviction = isinstance(ladder, dict) and ladder.get("source") == "conviction_board"
     for name, charter in CHARTERS.items():
+        if agents is not None and name not in agents:
+            continue
+        if conviction:
+            charter = CONVICTION_CHARTERS.get(name, charter)
         try:
             view = _budgeted_context(_agent_view(name, context))
             out = specialist_llm(charter, f"Today's context (your specialist slice):\n{view}")

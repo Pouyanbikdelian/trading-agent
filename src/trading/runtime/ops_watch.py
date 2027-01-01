@@ -105,7 +105,64 @@ def _journal_max_age_h(kind: str, default: float) -> float:
         every, _anchor = cadence_from(settings)
     except Exception:
         return default
+    if every == 0:
+        return float("inf")  # on request: a quiet month is the operator's choice
     return max(default, 7 * 24.0 * every + 72.0)
+
+
+#: The free watchers of an on-request desk: state file, where its last run is
+#: written, hours allowed. The weekday ones have to span a long weekend. The
+#: owner no longer has a scheduled cycle to notice a quiet machine by, so these
+#: failing in silence would look exactly like a calm market (2027-01-01).
+_WATCHERS: tuple[tuple[str, str, tuple[str, ...], float], ...] = (
+    ("holdings news", "holdings_news.json", ("last_scan", "t"), 4.0),
+    ("event odds", "event_odds.json", ("checked_at",), 6.0),
+    ("market signal", "market_signal.json", ("checked_at",), 100.0),
+    ("conviction scan", "conviction_scan.json", ("last_scan",), 100.0),
+)
+_PROCESS_STARTED = datetime.now(tz=timezone.utc)
+#: A watcher that has never written anything is only a fault after this long.
+_FIRST_RUN_GRACE_H = 24.0
+
+
+def check_watchers(
+    state_dir: Path, *, now: datetime | None = None, started: datetime | None = None
+) -> list[str]:
+    """Did the free watchers run, and did they reach their feeds?"""
+    from trading.agents.conviction import enabled as conviction_style
+    from trading.runtime.holdings_news import enabled as news_enabled
+
+    now = now or datetime.now(tz=timezone.utc)
+    up_h = (now - (started or _PROCESS_STARTED)).total_seconds() / 3600.0
+    off = set()
+    if not news_enabled():
+        off.add("holdings news")
+    if not conviction_style():
+        off.add("conviction scan")
+    issues: list[str] = []
+    for label, filename, keys, max_h in _WATCHERS:
+        if label in off:
+            continue
+        try:
+            raw: Any = json.loads((Path(state_dir) / filename).read_text())
+        except (OSError, ValueError):
+            raw = {}
+        value = raw
+        for key in keys:
+            value = value.get(key) if isinstance(value, dict) else None
+        stamp = _parse_aware_timestamp(value)
+        if stamp is None:
+            if up_h > _FIRST_RUN_GRACE_H:
+                issues.append(f"{label}: has never worked since the last restart")
+            continue
+        age_h = (now - stamp).total_seconds() / 3600.0
+        if age_h > max_h:
+            issues.append(f"{label}: last worked {age_h:.0f}h ago (limit {max_h:.0f}h)")
+        elif label == "holdings news":
+            scan = raw["last_scan"]
+            if scan.get("failed") and not scan.get("fetched"):
+                issues.append(f"{label}: every feed failed in the last scan")
+    return issues
 
 
 def check_learning_loops(state_dir: Path, *, now: datetime | None = None) -> list[str]:
@@ -441,6 +498,10 @@ def check_health(state_dir: Path, *, now: datetime | None = None) -> list[str]:
         issues.extend(check_learning_loops(state_dir, now=now))
     except Exception:
         logger.bind(component="ops_watch").exception("learning-loop check failed")
+    try:
+        issues.extend(check_watchers(state_dir, now=now))
+    except Exception:
+        logger.bind(component="ops_watch").exception("watcher check failed")
 
     return issues
 

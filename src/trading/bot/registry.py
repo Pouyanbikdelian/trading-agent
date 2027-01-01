@@ -68,10 +68,10 @@ REGISTRY: tuple[Spec, ...] = (
     Spec("/pending", "orders currently working", aliases=("/pending_orders", "/pending-orders")),
     Spec("/report", "written summary of the book and the news"),
     Spec("/correlation", "12m correlation matrix of holdings", aliases=("/corr",)),
-    Spec("/memory", "agent scorecard: calibration and source trust"),
+    Spec("/memory", "agent scorecard: who beats the S&P, and source trust"),
     Spec(
         "/watchlist",
-        "show the dashboard watchlist or propose an add/remove",
+        "the companies every agent looks at first: show, add or remove",
         usage="/watchlist [add|remove SYMBOL|undo]",
         example="/watchlist add NVDA",
         aliases=("/watch",),
@@ -91,7 +91,7 @@ REGISTRY: tuple[Spec, ...] = (
     Spec(
         "/edge",
         "did our picks beat the names we passed on?",
-        usage="/edge [why] [5|21|63]",
+        usage="/edge [why] [5|21|63|126|252]",
         example="/edge why 21",
     ),
     Spec(
@@ -162,6 +162,20 @@ REGISTRY: tuple[Spec, ...] = (
         "macro & geopolitical headlines (24h); 'detail' expands, 'now' scans",
         usage="/events [detail|now]",
         example="/events now",
+    ),
+    Spec(
+        "/news",
+        "what's new on your holdings; free, no Claude run",
+        usage="/news [now]",
+        example="/news now",
+    ),
+    Spec("/risk", "market risk alarm, event odds and the levels that would change them"),
+    Spec("/board", "great companies that are cheap right now, your watchlist first"),
+    Spec(
+        "/check",
+        "have Claude check one company: best in class, partners, deals, why it's cheap",
+        usage="/check SYMBOL",
+        example="/check NVDA",
     ),
     Spec("/forget", "reset the conversation thread", aliases=("/newtopic",)),
     Spec(

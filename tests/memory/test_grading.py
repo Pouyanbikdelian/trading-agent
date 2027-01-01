@@ -128,10 +128,17 @@ class TestGradingActuallyGrades:
         out = grade_due_predictions(mem, data)
         assert out["graded"] == 0
 
-    def test_same_day_expiry_waits_for_next_daily_bar_not_a_cache_repair(self, desk) -> None:
-        mem, data = desk
+    def test_same_day_expiry_waits_for_next_daily_bar_not_a_cache_repair(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A fixed trading day. On a weekend or holiday there is no bar to wait
+        # for, so with today's date this failed two days out of seven.
+        day = datetime(2026, 12, 22, 12, tzinfo=timezone.utc)
+        monkeypatch.setitem(globals(), "NOW", day)
+        mem, data = MemoryStore(tmp_path / "memory"), tmp_path / "parquet"
+        _write_prices(data, "AAPL")
         _predict(mem, agent="scout", horizon=1, days_ago=1, subject="AAPL")
-        out = grade_due_predictions(mem, data)
+        out = grade_due_predictions(mem, data, asof=day)
         assert out["graded"] == 0 and out["skipped"] == 1
         assert out["awaiting_next_daily_bar_subjects"] == ["AAPL"]
         assert out["cache_behind_subjects"] == []

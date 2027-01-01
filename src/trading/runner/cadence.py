@@ -14,7 +14,9 @@ missed-cycle watchdog and the dashboard's "coming up" list must all agree
 on which Fridays are cycle Fridays. They all ask :func:`in_cycle_week`, or
 wrap their trigger in :class:`EveryNWeeks`, with the same two settings:
 
-* ``CYCLE_EVERY_WEEKS`` — 1 (every week, the old behaviour) or more;
+* ``CYCLE_EVERY_WEEKS`` — 1 (every week, the old behaviour) or more, or 0 for
+  no schedule at all: cycles, PM runs and debates happen only when the
+  operator asks (2027-01-01, his call);
 * ``CYCLE_ANCHOR_DATE`` — any date in a week that DOES have a cycle.
 
 Weeks are Monday-based in the schedule's own time zone, so a trigger that
@@ -42,20 +44,31 @@ def _monday(d: date) -> date:
 
 
 def cadence_from(settings: Any) -> tuple[int, date | None]:
-    """``(every_weeks, anchor)`` from settings, defaulting to weekly."""
+    """``(every_weeks, anchor)`` from settings, defaulting to weekly.
+
+    Zero is a real answer, not a missing one: nothing is scheduled.
+    """
+    value = getattr(settings, "cycle_every_weeks", 1)
     try:
-        every = int(getattr(settings, "cycle_every_weeks", 1) or 1)
+        every = 1 if value is None else int(value)
     except (TypeError, ValueError):
         every = 1
     anchor = getattr(settings, "cycle_anchor_date", None)
-    return max(1, every), anchor if isinstance(anchor, date) else None
+    return max(0, every), anchor if isinstance(anchor, date) else None
+
+
+def on_request(settings: Any) -> bool:
+    """True when nothing runs on a schedule and the operator starts each cycle."""
+    return cadence_from(settings)[0] == 0
 
 
 def in_cycle_week(
     when: datetime, *, every_weeks: int, anchor: date | None, tz: str = "America/New_York"
 ) -> bool:
     """Is ``when`` (aware) in a week that has a scheduled cycle?"""
-    if every_weeks <= 1:
+    if every_weeks == 0:
+        return False
+    if every_weeks == 1:
         return True
     if when.tzinfo is None:
         raise ValueError("when must be timezone-aware")
@@ -99,16 +112,37 @@ class EveryNWeeks(BaseTrigger):  # type: ignore[misc]
         )
 
 
+class Never(BaseTrigger):  # type: ignore[misc]
+    """A trigger that never fires.
+
+    Not ``None``: APScheduler reads a missing trigger as "run this now". With
+    this one the job stays registered and idle, so everything that looks a job
+    up by name still finds it.
+    """
+
+    def get_next_fire_time(
+        self, previous_fire_time: datetime | None, now: datetime
+    ) -> datetime | None:
+        return None
+
+    def __str__(self) -> str:
+        return "only on request"
+
+
 def gate(trigger: Any, *, every_weeks: int, anchor: date | None, tz: str) -> Any:
-    """``trigger`` unchanged when weekly, otherwise wrapped."""
-    if trigger is None or every_weeks <= 1:
+    """``trigger`` unchanged when weekly, wrapped for N weeks, idle for zero."""
+    if trigger is None or every_weeks == 1:
         return trigger
+    if every_weeks == 0:
+        return Never()
     return EveryNWeeks(trigger, every_weeks=every_weeks, anchor=anchor, tz=tz)
 
 
 def describe(every_weeks: int, next_fire: datetime | None, tz: str) -> str:
     """The suffix an operator reads: '' when weekly, else 'every 2 weeks — next Fri 09 Oct'."""
-    if every_weeks <= 1:
+    if every_weeks == 0:
+        return ", only when you ask"
+    if every_weeks == 1:
         return ""
     nxt = f" — next {next_fire.astimezone(ZoneInfo(tz)):%a %d %b}" if next_fire else ""
     return f", every {every_weeks} weeks{nxt}"

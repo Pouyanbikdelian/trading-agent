@@ -51,6 +51,23 @@ class Fundamentals(BaseModel):
     profit_margin: float | None = None
     free_cash_flow_positive: bool | None = None
 
+    # Added 2027-01-01 for the conviction desk (agents/conviction.py). All
+    # optional: a cache written before then simply reads back as None.
+    name: str | None = None
+    gross_margin: float | None = None
+    operating_margin: float | None = None
+    fcf_margin: float | None = None
+    """Free cash flow / revenue, trailing twelve months."""
+    revenue_growth: float | None = None
+    """Latest quarter vs the same quarter a year earlier. 0.08 = +8%."""
+    earnings_growth: float | None = None
+    return_on_assets: float | None = None
+    trailing_pe: float | None = None
+    forward_pe: float | None = None
+    as_of: str | None = None
+    """ISO date this row was fetched. Per row, because a top-up refreshes a
+    handful of names and must not make the other 500 look new."""
+
 
 class ScreenConfig(BaseModel):
     """Knobs the runner / CLI use to dial each screen in or out."""
